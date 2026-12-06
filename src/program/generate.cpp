@@ -13474,6 +13474,8 @@ int main(int argc, char** argv) {
             }
             sp.set_tp(&tp1->comm, 0, tp1->host_res.data(), &tp1->sp);
             tp1->sp.set_tp(&tp1->comm, 1, host_res.data(), &sp);
+            sp.set_sp_hc(!use_mtp);
+            tp1->sp.set_sp_hc(!use_mtp);
         }
         strata::prefill::Prefill* room_path = nullptr;
         auto init_prompt_paths = [&]() -> int {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"

@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_router.hpp"
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cfloat>
@@ -472,7 +473,9 @@ __global__ void __launch_bounds__(256) bf16_2560_router_mega_k(
         int32_t* __restrict__ ids_out, uint32_t* __restrict__ seq, uint32_t ring,
         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
         int32_t* __restrict__ pl, long long capx, uint32_t* __restrict__ skip,
-        const unsigned long long* __restrict__ host_blobs, int layer_idx, int miss_frac256) {
+        const unsigned long long* __restrict__ host_blobs, int layer_idx, int miss_frac256,
+        const float* __restrict__ lora_tmp, const float* __restrict__ lora_b_f32,
+        const __half* __restrict__ lora_b_f16, int lora_rank) {
     constexpr int n_out = 512;
     const int t = threadIdx.x;
     const int warp = t >> 5, lane = t & 31;
@@ -564,13 +567,24 @@ __global__ void __launch_bounds__(256) bf16_2560_router_mega_k(
         __syncthreads();
         if (warp < RPB && lane < 8) {
             const int r = warp;
+            const int expert_row = o0 + r;
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
                 float s = partials[r][k][lane];
+                if (lora_rank > 0 && lora_tmp != nullptr) {
+                    const float* tr = lora_tmp + (size_t) k * (size_t) lora_rank;
+                    if (lora_b_f32 != nullptr) {
+                        const float* br = lora_b_f32 + (size_t) expert_row * (size_t) lora_rank;
+                        for (int i = lane; i < lora_rank; i += 8) s = __fmaf_rn(tr[i], __ldg(br + i), s);
+                    } else if (lora_b_f16 != nullptr) {
+                        const __half* br = lora_b_f16 + (size_t) expert_row * (size_t) lora_rank;
+                        for (int i = lane; i < lora_rank; i += 8) s = __fmaf_rn(tr[i], __half2float(__ldg(br + i)), s);
+                    }
+                }
                 s += __shfl_xor_sync(0xffu, s, 4, 8);
                 s += __shfl_xor_sync(0xffu, s, 2, 8);
                 s += __shfl_xor_sync(0xffu, s, 1, 8);
-                if (lane == 0) y[(size_t) k * ldy + o0 + r] = s;
+                if (lane == 0) y[(size_t) k * ldy + expert_row] = s;
             }
         }
     }
@@ -791,12 +805,13 @@ inline void launch_router_mega(
     int32_t* ids_out, uint32_t* seq, uint32_t ring, const uint8_t* cache_base,
     const unsigned long long* slot_off, long long blob, int32_t* pl, long long capx,
     uint32_t* skip, cudaStream_t st,
-    const unsigned long long* host_blobs, int layer_idx, int miss_frac256) {
+    const unsigned long long* host_blobs, int layer_idx, int miss_frac256,
+    const float* lora_tmp, const float* lora_b_f32, const __half* lora_b_f16, int lora_rank) {
     const unsigned nb = (unsigned) (512 / RPB + (AUX ? 1 : 0));
     bf16_2560_router_mega_k<RPB, NT, AUX, BELL><<<nb, 256, 0, st>>>(
         x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, x_out, done_ctr, ids, weights,
         res0, res1, ids_out, seq, ring, cache_base, slot_off, blob, pl, capx, skip,
-        host_blobs, layer_idx, miss_frac256);
+        host_blobs, layer_idx, miss_frac256, lora_tmp, lora_b_f32, lora_b_f16, lora_rank);
 }
 }  // namespace
 
@@ -807,7 +822,8 @@ void native_router_fused_bf16_bell_plan(
     const int32_t* res_self, const int32_t* res_peer,
     const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
     int32_t* pl, long long capx, uint32_t* skip, uint32_t* done_ctr, bool bell, void* stream,
-    const unsigned long long* host_blobs, int layer_idx, int miss_frac256) {
+    const unsigned long long* host_blobs, int layer_idx, int miss_frac256,
+    const float* lora_tmp, const float* lora_b_f32, const void* lora_b_f16, int lora_rank) {
 #if defined(STRATA_VERIFY_MAX_T) && STRATA_VERIFY_MAX_T > 8
     constexpr int kMegaMaxT = STRATA_VERIFY_MAX_T;
 #else
@@ -821,7 +837,8 @@ void native_router_fused_bf16_bell_plan(
         throw std::invalid_argument("native_router_fused_bf16_bell_plan: bad arguments");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const bool has_aux = (w_aux != nullptr && y_aux != nullptr);
-#define STRATA_MEGA_CASE(NT) case NT: {         constexpr int RPB = (NT == 1 || NT > 8) ? 2 : 4;         if (bell) {             if (has_aux) launch_router_mega<RPB, NT, true, true>(x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, x_out, done_ctr, ids, weights, res_self, res_peer, ids_out, d_seq, ring, cache_base, slot_off, blob, pl, capx, skip, st, host_blobs, layer_idx, miss_frac256);             else launch_router_mega<RPB, NT, false, true>(x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, x_out, done_ctr, ids, weights, res_self, res_peer, ids_out, d_seq, ring, cache_base, slot_off, blob, pl, capx, skip, st, host_blobs, layer_idx, miss_frac256);         } else {             if (has_aux) launch_router_mega<RPB, NT, true, false>(x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, x_out, done_ctr, ids, weights, res_self, res_peer, ids_out, d_seq, ring, cache_base, slot_off, blob, pl, capx, skip, st, host_blobs, layer_idx, miss_frac256);             else launch_router_mega<RPB, NT, false, false>(x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, x_out, done_ctr, ids, weights, res_self, res_peer, ids_out, d_seq, ring, cache_base, slot_off, blob, pl, capx, skip, st, host_blobs, layer_idx, miss_frac256);         }     } break
+    const __half* const lb16 = reinterpret_cast<const __half*>(lora_b_f16);
+#define STRATA_MEGA_CASE(NT) case NT: {         constexpr int RPB = (NT == 1 || NT > 8) ? 2 : 4;         if (bell) {             if (has_aux) launch_router_mega<RPB, NT, true, true>(x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, x_out, done_ctr, ids, weights, res_self, res_peer, ids_out, d_seq, ring, cache_base, slot_off, blob, pl, capx, skip, st, host_blobs, layer_idx, miss_frac256, lora_tmp, lora_b_f32, lb16, lora_rank);             else launch_router_mega<RPB, NT, false, true>(x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, x_out, done_ctr, ids, weights, res_self, res_peer, ids_out, d_seq, ring, cache_base, slot_off, blob, pl, capx, skip, st, host_blobs, layer_idx, miss_frac256, lora_tmp, lora_b_f32, lb16, lora_rank);         } else {             if (has_aux) launch_router_mega<RPB, NT, true, false>(x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, x_out, done_ctr, ids, weights, res_self, res_peer, ids_out, d_seq, ring, cache_base, slot_off, blob, pl, capx, skip, st, host_blobs, layer_idx, miss_frac256, lora_tmp, lora_b_f32, lb16, lora_rank);             else launch_router_mega<RPB, NT, false, false>(x, ldx, w, logits, ldy, w_aux, y_aux, ldy_aux, x_out, done_ctr, ids, weights, res_self, res_peer, ids_out, d_seq, ring, cache_base, slot_off, blob, pl, capx, skip, st, host_blobs, layer_idx, miss_frac256, lora_tmp, lora_b_f32, lb16, lora_rank);         }     } break
     switch (n_tok) {
         STRATA_MEGA_CASE(1);
         STRATA_MEGA_CASE(2);

@@ -166,7 +166,9 @@
     "STRATA_QSA_FUSE_GATE": "1",
     "STRATA_TP_BIG_BAR1": "1",
     "STRATA_HC_BF16TC": "0",
-    "STRATA_DENSE_I8_TC_SHAPE_GATE": "0"
+    "STRATA_DENSE_I8_TC_SHAPE_GATE": "0",
+    "STRATA_LOOP_FP16": "1",
+    "STRATA_TP_SP_HC": "1"
   },
   "gpu": [
     0,

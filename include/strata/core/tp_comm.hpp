@@ -45,6 +45,12 @@ public:
     void allreduce_wait_add_bf16(float* local_buf, int n_elems, uint32_t step, int rank, void* stream);
     void allreduce_add_large(float* local_buf, int64_t n_elems, uint32_t& step, int rank, void* stream);
     const uint16_t* p2p_push_bf16_oneshot(const float* local_buf, int64_t n_elems, uint32_t& step, int rank, void* stream);
+    bool p2p_bf16_oneshot_ready() const;
+    const uint16_t* p2p_reduce_scatter_bf16_oneshot(const float* local_buf, int64_t T, int64_t sp_split, int64_t N,
+                                                    uint32_t& step, int rank, void* stream);
+    bool p2p_allgather_mixed_f16(uint16_t* mixed_h, uint16_t* mixed_bf, float* mixed,
+                                 int64_t T, int64_t sp_split, int64_t N,
+                                 uint32_t& step, int rank, void* stream);
     uint32_t* p2p_main_flag(int rank) const { return (p2p_dec_ && rank >= 0 && rank < 2) ? d_p2p_flag_[rank] : nullptr; }
     uint32_t* host_main_flag_dev(int rank) const { return (rank >= 0 && rank < 2) ? m_flag_[rank][rank] : nullptr; }
     void* p2p_head_arg(int dst_rank) const { return (p2p_dec_ && dst_rank >= 0 && dst_rank < 2) ? d_p2p_head_arg_[dst_rank] : nullptr; }

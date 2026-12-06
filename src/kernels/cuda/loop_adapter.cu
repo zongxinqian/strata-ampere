@@ -24,6 +24,8 @@ namespace strata::kernels {
 namespace {
 
 constexpr int kChunkTok = 256;
+constexpr int kLoraChunkTok = 2048;
+constexpr int kSideDecodeTok = 16;
 constexpr int kMaxRank = 128;
 constexpr int kMaxDevices = 16;
 constexpr int kCublasMinTok = 17;
@@ -290,17 +292,20 @@ struct LoopAdapterStore {
     std::vector<LoopLoraDev> coda_loras_dev;
 
     // Fixed scratch buffers (zero token-path allocs, CUDA-Graph safe)
-    float* d_lora_tmp = nullptr;        // [kChunkTok, kMaxRank] FP32
-    float* d_sh_lora_tmp = nullptr;     // [kChunkTok, kMaxRank] FP32 (dedicated for shared-expert stream!)
-    __half* d_lora_tmp_h = nullptr;     // [kChunkTok, kMaxRank] FP16 (STRATA_LOOP_FP16=1 prefill)
-    __half* d_sh_lora_tmp_h = nullptr;  // [kChunkTok, kMaxRank] FP16 (STRATA_LOOP_FP16=1 prefill)
-    float* d_f16_tmp = nullptr;         // [kChunkTok, max_f16_in_dim] (FP32 path: FP16->FP32 staging for prefill)
+    int ws_chunk_tok = kChunkTok;
+    float* d_lora_tmp = nullptr;        // [kLoraChunkTok, kMaxRank] FP32
+    float* d_sh_lora_tmp = nullptr;     // [kLoraChunkTok, kMaxRank] FP32 (dedicated for shared-expert stream!)
+    float* d_side1_lora_tmp = nullptr;  // [kSideDecodeTok, kMaxRank] FP32 (dedicated for decode side_ stream!)
+    float* d_side2_lora_tmp = nullptr;  // [kSideDecodeTok, kMaxRank] FP32 (dedicated for decode side2_ stream!)
+    __half* d_lora_tmp_h = nullptr;     // [kLoraChunkTok, kMaxRank] FP16 (STRATA_LOOP_FP16=1 prefill)
+    __half* d_sh_lora_tmp_h = nullptr;  // [kLoraChunkTok, kMaxRank] FP16 (STRATA_LOOP_FP16=1 prefill)
+    float* d_f16_tmp = nullptr;         // [ws_chunk_tok, max_f16_in_dim] (FP32 path: FP16->FP32 staging for prefill)
     int max_f16_in_dim = 0;
-    __half* d_x_f16 = nullptr;          // [kChunkTok, max_stage_dim] (FP16 path: FP32->FP16 staging for prefill)
+    __half* d_x_f16 = nullptr;          // [ws_chunk_tok, max_stage_dim] (FP16 path: FP32->FP16 staging for prefill)
     int max_stage_dim = 0;
-    float* d_ws_ns = nullptr;           // [kChunkTok, hc_dim]
-    float* d_ws_na = nullptr;           // [kChunkTok, hc_dim]
-    float* d_ws_rms = nullptr;          // [kChunkTok, hc]
+    float* d_ws_ns = nullptr;           // [ws_chunk_tok, hc_dim]
+    float* d_ws_na = nullptr;           // [ws_chunk_tok, hc_dim]
+    float* d_ws_rms = nullptr;          // [ws_chunk_tok, hc]
 
     void* alloc_dev(size_t bytes, std::string& err) {
         void* p = nullptr;
@@ -360,8 +365,11 @@ struct LoopAdapterStore {
         core_loras_dev.clear();
         coda_loras.clear();
         coda_loras_dev.clear();
+        ws_chunk_tok = kChunkTok;
         d_lora_tmp = nullptr;
         d_sh_lora_tmp = nullptr;
+        d_side1_lora_tmp = nullptr;
+        d_side2_lora_tmp = nullptr;
         d_lora_tmp_h = nullptr;
         d_sh_lora_tmp_h = nullptr;
         d_f16_tmp = nullptr;
@@ -1602,26 +1610,31 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
     }
 
     // 5. Fixed scratch buffers + cuBLAS handle for fast batched prefill
-    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
-    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
-    st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
-    st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc_dim * sizeof(float), err));
-    st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) cfg.hc * sizeof(float), err));
+    st.ws_chunk_tok = kChunkTok;
+    st.d_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kLoraChunkTok * kMaxRank * sizeof(float), err));
+    st.d_sh_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kLoraChunkTok * kMaxRank * sizeof(float), err));
+    st.d_side1_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kSideDecodeTok * kMaxRank * sizeof(float), err));
+    st.d_side2_lora_tmp = static_cast<float*>(st.alloc_dev((size_t) kSideDecodeTok * kMaxRank * sizeof(float), err));
+    st.d_ws_ns = static_cast<float*>(st.alloc_dev((size_t) st.ws_chunk_tok * (size_t) cfg.hc_dim * sizeof(float), err));
+    st.d_ws_na = static_cast<float*>(st.alloc_dev((size_t) st.ws_chunk_tok * (size_t) cfg.hc_dim * sizeof(float), err));
+    st.d_ws_rms = static_cast<float*>(st.alloc_dev((size_t) st.ws_chunk_tok * (size_t) cfg.hc * sizeof(float), err));
     if (st.use_fp16) {
         const int max_stage_dim = std::max(max_in_dim, (int) cfg.hc_dim);
         st.max_stage_dim = max_stage_dim;
-        st.d_x_f16 = static_cast<__half*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_stage_dim * sizeof(__half), err));
-        st.d_lora_tmp_h = static_cast<__half*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(__half), err));
-        st.d_sh_lora_tmp_h = static_cast<__half*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(__half), err));
-        if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_lora_tmp_h || !st.d_sh_lora_tmp_h || !st.d_x_f16 ||
+        st.d_x_f16 = static_cast<__half*>(st.alloc_dev((size_t) st.ws_chunk_tok * (size_t) max_stage_dim * sizeof(__half), err));
+        st.d_lora_tmp_h = static_cast<__half*>(st.alloc_dev((size_t) kLoraChunkTok * kMaxRank * sizeof(__half), err));
+        st.d_sh_lora_tmp_h = static_cast<__half*>(st.alloc_dev((size_t) kLoraChunkTok * kMaxRank * sizeof(__half), err));
+        if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_side1_lora_tmp || !st.d_side2_lora_tmp ||
+            !st.d_lora_tmp_h || !st.d_sh_lora_tmp_h || !st.d_x_f16 ||
             !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
             st.reset();
             return false;
         }
     } else {
         st.max_f16_in_dim = max_in_dim;
-        st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * (size_t) max_in_dim * sizeof(float), err));
-        if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_f16_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
+        st.d_f16_tmp = static_cast<float*>(st.alloc_dev((size_t) st.ws_chunk_tok * (size_t) max_in_dim * sizeof(float), err));
+        if (!st.d_lora_tmp || !st.d_sh_lora_tmp || !st.d_side1_lora_tmp || !st.d_side2_lora_tmp ||
+            !st.d_f16_tmp || !st.d_ws_ns || !st.d_ws_na || !st.d_ws_rms) {
             st.reset();
             return false;
         }
@@ -1638,6 +1651,7 @@ bool upload_to_store(LoopAdapterStore& st, int dev, const std::map<std::string, 
 }  // namespace
 
 const LoopAdapter& loop_adapter() { return g_pub; }
+bool loop_adapter_fp16() { return g_use_fp16; }
 
 const LoopLoraPair* LoopAdapter::lora(int pass, int64_t layer, LoopTarget target) const {
     if (!loaded()) return nullptr;
@@ -2044,8 +2058,9 @@ void loop_workspace_entry(const float* anchor, const float* m_prev, float* R_out
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    const int step_tok = st.ws_chunk_tok;
+    for (int t0 = 0; t0 < n_tok; t0 += step_tok) {
+        const int nt = std::min(step_tok, n_tok - t0);
         const float* a_ptr = anchor + (size_t) t0 * (size_t) hc_dim;
         const float* s_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
@@ -2140,8 +2155,9 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    const int step_tok = st.ws_chunk_tok;
+    for (int t0 = 0; t0 < n_tok; t0 += step_tok) {
+        const int nt = std::min(step_tok, n_tok - t0);
         const float* x_ptr = x + (size_t) t0 * (size_t) hc_dim;
         const float* mp_ptr = m_prev + (size_t) t0 * (size_t) hc_dim;
         float* o_ptr = R_out + (size_t) t0 * (size_t) hc_dim;
@@ -2194,16 +2210,19 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
     }
 }
 
-void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
-                   int n_tok, void* stream) {
+void loop_lora_add_slot(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
+                        int n_tok, int slot, void* stream) {
     if (n_tok <= 0) return;
     LoopAdapterStore& st = current_store();
     const LoopLoraDev* lp = lookup_lora_dev(g_pub, st, pass, layer, target);
     if (!lp) return;
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const bool is_sh =
-        (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
-    float* tmp = is_sh ? st.d_sh_lora_tmp : st.d_lora_tmp;
+        (slot == 3) || (target == LoopTarget::kShGate || target == LoopTarget::kShUp || target == LoopTarget::kShDown);
+    float* tmp = is_sh ? st.d_sh_lora_tmp
+               : (slot == 1 && n_tok <= kSideDecodeTok && st.d_side1_lora_tmp) ? st.d_side1_lora_tmp
+               : (slot == 2 && n_tok <= kSideDecodeTok && st.d_side2_lora_tmp) ? st.d_side2_lora_tmp
+               : st.d_lora_tmp;
     __half* tmp_h = is_sh ? st.d_sh_lora_tmp_h : st.d_lora_tmp_h;
     const bool fp16 = lp->is_fp16();
     // Note: verify decode runs on a side stream (n_tok <= 16) and under CUDA Graph capture; prefill is single-stream.
@@ -2212,8 +2231,9 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    const int step_tok = (use_blas && fp16) ? st.ws_chunk_tok : kLoraChunkTok;
+    for (int t0 = 0; t0 < n_tok; t0 += step_tok) {
+        const int nt = std::min(step_tok, n_tok - t0);
         const float* xp = x + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (fp16) {
@@ -2254,6 +2274,34 @@ void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64
     }
 }
 
+void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
+                   int n_tok, void* stream) {
+    loop_lora_add_slot(x, x_ld, y, y_ld, pass, layer, target, n_tok, 0, stream);
+}
+
+LoopLoraGateView loop_lora_proj_a_gate(const float* x, int x_ld, int pass, int64_t layer, int n_tok, void* stream) {
+    LoopLoraGateView out;
+    if (n_tok <= 0 || n_tok > kSideDecodeTok) return out;
+    LoopAdapterStore& st = current_store();
+    const LoopLoraDev* lp = lookup_lora_dev(g_pub, st, pass, layer, LoopTarget::kMoeGate);
+    if (!lp || !st.d_lora_tmp) return out;
+    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    if (lp->is_fp16()) {
+        lora_proj_a_f32_fp16w_kernel<<<dim3((unsigned) lp->rank, (unsigned) n_tok), 256, 0, cs>>>(
+            x, x_ld, lp->a_h, st.d_lora_tmp, lp->in_dim, lp->rank, n_tok);
+        out.tmp_f32 = st.d_lora_tmp;
+        out.b_f16 = lp->b_eff_h;
+        out.rank = lp->rank;
+    } else {
+        lora_proj_a_f32_kernel<<<dim3((unsigned) lp->rank, (unsigned) n_tok), 256, 0, cs>>>(
+            x, x_ld, lp->a, st.d_lora_tmp, lp->in_dim, lp->rank);
+        out.tmp_f32 = st.d_lora_tmp;
+        out.b_f32 = lp->b_eff;
+        out.rank = lp->rank;
+    }
+    return out;
+}
+
 void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass, int64_t layer,
                        LoopTarget target, int n_tok, void* stream) {
     if (n_tok <= 0) return;
@@ -2271,8 +2319,9 @@ void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int 
     const float one = 1.0f, zero = 0.0f;
     if (use_blas) cublasSetStream(st.blas, cs);
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    const int step_tok = (!fp16 && use_blas) ? st.ws_chunk_tok : kLoraChunkTok;
+    for (int t0 = 0; t0 < n_tok; t0 += step_tok) {
+        const int nt = std::min(step_tok, n_tok - t0);
         const uint16_t* xp = x_f16 + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (fp16) {

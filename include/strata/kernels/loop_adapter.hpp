@@ -106,6 +106,9 @@ struct LoopAdapter {
 /// Global loaded loop adapter (unloaded by default).
 const LoopAdapter& loop_adapter();
 
+/// True when the loop adapter was loaded in FP16 weight mode (`STRATA_LOOP_FP16=1`).
+bool loop_adapter_fp16();
+
 /// Load adapter checkpoint (`.safetensors` + optional sibling `.json`), pre-fold all pass gates for
 /// `num_passes`, and upload FP32 weights + tiny fixed scratch buffers to the current CUDA device.
 bool loop_adapter_load(const std::string& path, int num_passes, float cd_omega, int64_t n_layers,
@@ -255,6 +258,20 @@ void loop_cross_pass_mixer(const float* x, const float* m_prev, float* R_out, in
 /// No-op if no LoRA is registered for `(pass, layer, target)`.
 void loop_lora_add(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
                    int n_tok, void* stream);
+
+/// Stream-isolated variant of `loop_lora_add` for concurrent decode side streams (n_tok <= 16):
+/// `slot` 0 = primary `cs`, 1 = `side_`, 2 = `side2_`, 3 = `sh_cs_`.
+void loop_lora_add_slot(const float* x, int x_ld, float* y, int y_ld, int pass, int64_t layer, LoopTarget target,
+                        int n_tok, int slot, void* stream);
+
+/// Precomputed `tmp = x @ A^T` view for fusing `kMoeGate` LoRA B_eff directly into Mega-Router (decode `n_tok <= 16`).
+struct LoopLoraGateView {
+    const float* tmp_f32 = nullptr;
+    const float* b_f32 = nullptr;
+    const void* b_f16 = nullptr;
+    int rank = 0;
+};
+LoopLoraGateView loop_lora_proj_a_gate(const float* x, int x_ld, int pass, int64_t layer, int n_tok, void* stream);
 
 /// Same as `loop_lora_add`, reading IEEE FP16 (`uint16_t`) activations `x_f16` (used by prefill GEMM path).
 void loop_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int pass, int64_t layer,

@@ -235,6 +235,8 @@ public:
 
     /// TP=2 + EP=2: coordinate all-reduce and exclusive expert ownership with `peer_pf` via `tp`.
     void set_tp(core::TpComm* tp, int rank, const int32_t* peer_res, Prefill* peer_pf = nullptr);
+    /// TP=2 Sequence-Parallel Hyper-Connections (SP-HC): enable when caller does not consume full `m.R` after chunk (e.g. DFlash2, no MTP).
+    void set_sp_hc(bool allow) { sp_hc_allowed_ = allow; }
 
     /// Per-request Looped adapter configuration (propagates to `tp_peer_` and `next_`):
     /// `passes == 1` switches to stock 48-layer single-pass prefill; `passes >= 2` runs the loaded looped schedule
@@ -387,6 +389,7 @@ private:
     int tp_rank_ = 0;
     const int32_t* tp_peer_res_ = nullptr;
     Prefill* tp_peer_ = nullptr;
+    bool sp_hc_allowed_ = false;
     bool loop_req_set_ = false;
     bool loop_bypass_ = false;
     float loop_cd_omega_ = 0.0f;

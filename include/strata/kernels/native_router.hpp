@@ -39,5 +39,6 @@ void native_router_fused_bf16_bell_plan(
     const int32_t* res_self, const int32_t* res_peer,
     const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
     int32_t* pl, long long capx, uint32_t* skip, uint32_t* done_ctr, bool bell, void* stream,
-    const unsigned long long* host_blobs = nullptr, int layer_idx = 0, int miss_frac256 = 0);
+    const unsigned long long* host_blobs = nullptr, int layer_idx = 0, int miss_frac256 = 0,
+    const float* lora_tmp = nullptr, const float* lora_b_f32 = nullptr, const void* lora_b_f16 = nullptr, int lora_rank = 0);
 }

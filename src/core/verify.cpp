@@ -2199,14 +2199,25 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool has_ab_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kGdnA) ||
                                                   loop_adapter().has_lora(pass, l, LoopTarget::kGdnB));
                 const bool has_gdn_out_l = loop_on && loop_adapter().has_lora(pass, l, LoopTarget::kGdnOut);
-                const bool gdn_sidem = sidem && !has_gdn_l;
-                const bool gdn_side_proj = side_proj && !has_gdn_l;
+                // Stream-isolated LoRA scratch slots (slot 0=cs, 1=side_, 2=side2_) restore full 3-stream overlap on T=2 LoRA layers!
+                const bool gdn_sidem = sidem;
+                const bool gdn_side_proj = side_proj;
                 const bool gdn_br = br && !has_gdn_l;
                 if (gdn_sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
                     if (!branch(mfork_, cs, side_, "fork")) return false;
-                    gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                                 (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
-                                 (int) HV, n, side_);
+                    if (has_ab_l) {
+                        bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, ab_alpha_ + (size_t) tb * HV, HV, N, HV, n, side_);
+                        bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, ab_beta_ + (size_t) tb * HV, HV, N, HV, n, side_);
+                        loop_lora_add_slot(xm, (int) N, ab_alpha_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnA, n, 1, side_);
+                        loop_lora_add_slot(xm, (int) N, ab_beta_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnB, n, 1, side_);
+                        loop_gdn_ab_epilogue(ab_alpha_ + (size_t) tb * HV, ab_beta_ + (size_t) tb * HV,
+                                             (const float*) wdt->data, (const float*) wsa->data,
+                                             gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) HV, n, side_);
+                    } else {
+                        gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                                     (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
+                                     (int) HV, n, side_);
+                    }
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
@@ -2225,6 +2236,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
                                                               (int) N, (int) ZV, n, side2_);
                     else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
+                    if (has_gdn_l) loop_lora_add_slot(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, 2, side2_);
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
                 }
                 if (gdn_br) {   // STRATA_DF_BRANCH: a/b and z beside q/k/v and the conv; all of them read only this layer's input
@@ -2269,7 +2281,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     join(0);
                     join(1);
                 } else {
-                if (has_ab_l) {
+                if (has_ab_l && !gdn_sidem) {
                     bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wa->data, ab_alpha_ + (size_t) tb * HV, HV, N, HV, n, cs);
                     bf16_gemv_fp32_mmvf_multi(xm, N, (const uint16_t*) wb->data, ab_beta_ + (size_t) tb * HV, HV, N, HV, n, cs);
                     loop_lora_add(xm, (int) N, ab_alpha_ + (size_t) tb * HV, (int) HV, pass, l, LoopTarget::kGdnA, n, cs);
@@ -2282,8 +2294,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                              n, cs);
                 stamp(l, 4, grp);
-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
-                if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+                if (!gdn_side_proj) {
+                    mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                    if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
+                }
                 stamp(l, 5, grp);
                 if (gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                     err = "verify: the gate projection's branch could not join";
@@ -2365,8 +2379,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaV) ||
                                                    loop_adapter().has_lora(pass, l, LoopTarget::kQsaO));
                 const bool has_qsa_o_l = loop_on && loop_adapter().has_lora(pass, l, LoopTarget::kQsaO);
-                const bool qsa_sidem = sidem && !has_qsa_l;
-                const bool qsa_side_proj = side_proj && !has_qsa_l;
+                // Indexer on side_ has zero LoRAs; q_chain on side2_ uses isolated LoRA slot 2 (100% race-free vs cs slot 0).
+                const bool qsa_sidem = sidem;
+                const bool qsa_side_proj = side_proj;
                 const WeightRef *wik = need(v, "indexer.k_proj.weight", err), *wq = need(v, "attn_q.weight", err),
                                 *wk = need(v, "attn_k.weight", err), *wv = need(v, "attn_v.weight", err),
                                 *wo = need(v, "attn_output.weight", err), *wiq = need(v, "indexer.q_proj.weight", err),
@@ -2548,8 +2563,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
                                      (int) (NH * 2 * HD), n, ns);
                     if (has_qsa_l)
-                        loop_lora_add(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
-                                      LoopTarget::kQsaQ, n, ns);
+                        loop_lora_add_slot(xm, (int) N, qfull_ + (size_t) tb * NH * 2 * HD, (int) (NH * 2 * HD), pass, l,
+                                           LoopTarget::kQsaQ, n, ns == side2_ ? 2 : 0, ns);
                     if (qb) {
                         if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
                             native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
@@ -2864,9 +2879,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
         const bool has_gate_l = loop_on && loop_adapter().has_lora(pass, l, LoopTarget::kMoeGate);
         const uint32_t step_ring = (uint32_t) ((int64_t) sidx * G + grp + 1);
-        // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch, its sigmoid + row scale
-        // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
-        const WeightRef* w_sgi = (!has_gate_l && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
         bool sg_ready = false;
         const float route_prior = g_route_prior();
         const bool fuse_router_bell =
@@ -2898,7 +2910,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(STRATA_USE_HIP)
             false;
 #else
-            !has_gate_l && mega_router_env && !prof_on_ && use_tp2_dev_plan_early && router_ctr_ != nullptr &&
+            mega_router_env && !prof_on_ && use_tp2_dev_plan_early && router_ctr_ != nullptr &&
             dec_batch && n >= 1 && n <= strata::kernels::kVerifyMaxT && w_router != nullptr && native_router_enabled() && N == 2560 && NE == 512 && K == 10 &&
             route_prior <= 0.0f && route_resident_cfg().margin <= 0.0f && !rs_on_ &&
             (reinterpret_cast<uintptr_t>(mixed_ + tb * N) & 7u) == 0 &&
@@ -2907,7 +2919,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
               m_x_ != nullptr && m_ids_ != nullptr && m_seq_ != nullptr &&
               (((uintptr_t) xm | (uintptr_t) (m_x_ + tb * N)) & 15u) == 0));
 #endif
-        if (has_gate_l && w_router != nullptr) {
+        // S26 STRATA_LFUSE=1: the shared expert's gate row rides in the router GEMV launch (now also active on T=2 LoRA layers via Mega-Router!)
+        const WeightRef* w_sgi = ((!has_gate_l || can_mega_router) && lfuse_on(n) && g_lfuse_gate()) ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+        if (has_gate_l && w_router != nullptr && !can_mega_router) {
             try {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
@@ -2927,6 +2941,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         } else if (dec_batch && n >= 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
             try {
                 if (can_mega_router) {
+                    LoopLoraGateView glora;
+                    if (has_gate_l)
+                        glora = loop_lora_proj_a_gate(mixed_ + (size_t) tb * N, (int) N, pass, l, n, cs);
                     int32_t* const r_pl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
                     const bool is_rank1 = (tp_ != nullptr && tp_rank_ == 1);
                     const int r_miss_frac = (n >= hits_.tp2_miss_min_t) ? hits_.tp2_miss_256 : 0;
@@ -2942,7 +2959,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         r_pl, (long long) max_t_ * K, (is_rank1 && !gpu1_cpu_miss_early) ? nullptr : (skip_ + grp),
                         router_ctr_, !is_rank1, cs,
                         (is_rank1 && hits_.d_host_blobs != nullptr) ? (const unsigned long long*) (hits_.d_host_blobs + l * NE) : nullptr,
-                        (int) l, r_miss_frac);
+                        (int) l, r_miss_frac,
+                        glora.tmp_f32, glora.b_f32, glora.b_f16, glora.rank);
                     sg_ready = (w_sgi != nullptr);
                     tp2_planned_[grp] = true;
                 } else {

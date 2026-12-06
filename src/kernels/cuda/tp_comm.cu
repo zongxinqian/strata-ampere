@@ -1139,6 +1139,56 @@ __global__ void tp_pack_fp16_push_kernel(const float* __restrict__ src,
     }
 }
 
+__global__ void tp_unpack_f16_to_mixed_kernel(const __half* __restrict__ peer_f16,
+                                              __half* __restrict__ dst_h,
+                                              __nv_bfloat16* __restrict__ dst_bf,
+                                              float* __restrict__ dst_f32,
+                                              int64_t n_elems) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const int64_t n8 = n_elems >> 3;
+    const uint4* p4 = reinterpret_cast<const uint4*>(peer_f16);
+    uint4* h4 = reinterpret_cast<uint4*>(dst_h);
+    uint4* bf4 = reinterpret_cast<uint4*>(dst_bf);
+    float4* f4 = reinterpret_cast<float4*>(dst_f32);
+    for (int64_t i = tid; i < n8; i += stride) {
+        const uint4 v = load_cv_u4(p4 + i);
+        h4[i] = v;
+        __half2 p0, p1, p2, p3;
+        std::memcpy(&p0, &v.x, 4);
+        std::memcpy(&p1, &v.y, 4);
+        std::memcpy(&p2, &v.z, 4);
+        std::memcpy(&p3, &v.w, 4);
+        const float2 a0 = __half22float2(p0);
+        const float2 a1 = __half22float2(p1);
+        const float2 a2 = __half22float2(p2);
+        const float2 a3 = __half22float2(p3);
+        if (f4 != nullptr) {
+            f4[2 * i]     = make_float4(a0.x, a0.y, a1.x, a1.y);
+            f4[2 * i + 1] = make_float4(a2.x, a2.y, a3.x, a3.y);
+        }
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(a0.x, a0.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(a1.x, a1.y);
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(a2.x, a2.y);
+        const __nv_bfloat162 b3 = __floats2bfloat162_rn(a3.x, a3.y);
+        uint4 bfv;
+        std::memcpy(&bfv.x, &b0, 4);
+        std::memcpy(&bfv.y, &b1, 4);
+        std::memcpy(&bfv.z, &b2, 4);
+        std::memcpy(&bfv.w, &b3, 4);
+        bf4[i] = bfv;
+    }
+    for (int64_t i = (n8 << 3) + tid; i < n_elems; i += stride) {
+        const uint16_t raw = *(const volatile uint16_t*) (reinterpret_cast<const uint16_t*>(peer_f16) + i);
+        __half hf;
+        std::memcpy(&hf, &raw, 2);
+        dst_h[i] = hf;
+        const float fv = __half2float(hf);
+        if (dst_f32 != nullptr) dst_f32[i] = fv;
+        dst_bf[i] = __float2bfloat16(fv);
+    }
+}
+
 #if defined(__linux__) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
 struct CudaVmmApi {
     using FnGran = CUresult (*)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags);
@@ -1536,7 +1586,7 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
         if (want && can01 != 0 && can10 != 0) {
             // STRATA_TP_BIG_BAR1: default auto (keeps 22 MiB slab so 256 MiB BAR1 hosts are untouched);
             // =1 enables 72 MiB default VMM pipe (14745 tok one-shot fused BF16 AR, covering 13824 prefill chunks)
-            //    + dedicated 4 x 2 MiB disjoint QSA prefill P2P ring when both GPUs expose >= 16384 MiB BAR1 (32 GiB ReBAR);
+            //    + dedicated 4 x 4 MiB disjoint QSA prefill P2P ring (fits 256x2051x4 = 2.003 MiB batch in 1 shot!) when both GPUs expose >= 16384 MiB BAR1 (32 GiB ReBAR);
             // =2 forces Big-BAR1 defaults regardless of sysfs detection (pipe overridable via STRATA_TP_VMM_PIPE_MB).
             const size_t min_bar1_mib = bar1_mib_[0] < bar1_mib_[1] ? bar1_mib_[0] : bar1_mib_[1];
             const char* bb_env = std::getenv("STRATA_TP_BIG_BAR1");
@@ -1554,7 +1604,7 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
             p2p_pipe_elems_ = ((int64_t) pipe_mb << 20) / (int64_t) sizeof(uint16_t);
             const size_t dec_bytes = kRingSlots * kP2pDecSlotFloats * sizeof(float);
             size_t pipe_tx_bytes = (size_t) p2p_pipe_elems_ * sizeof(uint16_t);
-            size_t qsa_pf_big_bytes = use_big_bar1 ? (8u << 20) : 0u;   // 4 x 2 MiB disjoint QSA prefill ring
+            size_t qsa_pf_big_bytes = use_big_bar1 ? (10u << 20) : 0u;   // 4 x 2.5 MiB disjoint QSA prefill ring (fits 2.003 MiB batch in 1 shot)
             size_t slab_bytes = dec_bytes + 2u * pipe_tx_bytes + (2048u << 10) + qsa_pf_big_bytes;
             bool alloc_ok = false;
 
@@ -1584,7 +1634,7 @@ bool TpComm::init(int dev0, int dev1, size_t max_floats, std::string& err) {
                         vmm_alloc_peer_slab(dev_[1], dev_[0], slab_bytes, vmm_base_[1], vmm_handle_[1], vmm_bytes_[1]);
                 }
                 if (vmm_ok) {
-                    qsa_pf_slot_bytes_ = qsa_pf_big_bytes ? (2u << 20) : 65536u;
+                    qsa_pf_slot_bytes_ = qsa_pf_big_bytes ? (2560u << 10) : 65536u;
                     qsa_pf_ring_slots_ = qsa_pf_big_bytes ? 4 : 8;
                     for (int r = 0; r < 2; ++r) {
                         uint8_t* base = reinterpret_cast<uint8_t*>(vmm_base_[r]);
@@ -2146,6 +2196,89 @@ const uint16_t* TpComm::p2p_push_bf16_oneshot(const float* local_buf, int64_t n_
         local_buf, reinterpret_cast<__nv_bfloat16*>(d_p2p_tx_[1 - rank][b]), n_elems);
     tp_barrier_kernel<<<1, 1, 0, cs>>>(d_p2p_flag_[1 - rank], d_p2p_flag_[rank], cur_step);
     return reinterpret_cast<const uint16_t*>(d_p2p_tx_[rank][b]);
+}
+
+bool TpComm::p2p_bf16_oneshot_ready() const {
+    static const bool fuse_pf_ar = [] {
+        const char* v = std::getenv("STRATA_TP_FUSE_PF_AR");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    static const int ar_mode = [] {
+        const char* v = std::getenv("STRATA_TP_AR_MODE");
+        if (v == nullptr) return 1;
+        if (std::strcmp(v, "fp32") == 0 || std::strcmp(v, "0") == 0) return 0;
+        if (std::strcmp(v, "q8") == 0 || std::strcmp(v, "2") == 0) return 2;
+        if (std::strcmp(v, "fp16") == 0 || std::strcmp(v, "half") == 0 || std::strcmp(v, "3") == 0) return 3;
+        return 1;
+    }();
+    return fuse_pf_ar && p2p_ && ar_mode == 1 &&
+           d_p2p_tx_[0][0] != nullptr && d_p2p_tx_[1][0] != nullptr &&
+           d_p2p_flag_[0] != nullptr && d_p2p_flag_[1] != nullptr;
+}
+
+const uint16_t* TpComm::p2p_reduce_scatter_bf16_oneshot(const float* local_buf, int64_t T, int64_t sp_split, int64_t N,
+                                                        uint32_t& step, int rank, void* stream) {
+    if (!p2p_bf16_oneshot_ready() || local_buf == nullptr || T <= 0 || sp_split <= 0 || sp_split >= T || N <= 0)
+        return nullptr;
+    // Rank 0 owns tail [sp_split, T), Rank 1 owns head [0, sp_split).
+    // Each rank pushes the PEER's slice of local_buf to the peer's VMM slab, then consumes peer's contribution to its own slice.
+    const int64_t peer_t0 = (rank == 0) ? 0 : sp_split;
+    const int64_t peer_tn = (rank == 0) ? sp_split : (T - sp_split);
+    const int64_t my_tn = (rank == 0) ? (T - sp_split) : sp_split;
+    const int64_t peer_elems = peer_tn * N;
+    const int64_t my_elems = my_tn * N;
+    if (peer_elems <= 0 || my_elems <= 0 || peer_elems > p2p_pipe_elems_ || my_elems > p2p_pipe_elems_)
+        return nullptr;
+    flag_dirty_ = true;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const uint32_t cur_step = ++step;
+    const int b = (int) (cur_step & 1u);
+    const int64_t n8 = (peer_elems + 7) >> 3;
+    const int blocks = (int) ((n8 + 255) / 256 < 256 ? (n8 + 255) / 256 : 256);
+    tp_pack_bf16_push_kernel<<<blocks > 0 ? blocks : 1, 256, 0, cs>>>(
+        local_buf + peer_t0 * N, reinterpret_cast<__nv_bfloat16*>(d_p2p_tx_[1 - rank][b]), peer_elems);
+    tp_barrier_kernel<<<1, 1, 0, cs>>>(d_p2p_flag_[1 - rank], d_p2p_flag_[rank], cur_step);
+    return reinterpret_cast<const uint16_t*>(d_p2p_tx_[rank][b]);
+}
+
+bool TpComm::p2p_allgather_mixed_f16(uint16_t* mixed_h, uint16_t* mixed_bf, float* mixed,
+                                     int64_t T, int64_t sp_split, int64_t N,
+                                     uint32_t& step, int rank, void* stream) {
+    if (!p2p_ || mixed_h == nullptr || mixed_bf == nullptr ||
+        T <= 0 || sp_split <= 0 || sp_split >= T || N <= 0 ||
+        d_p2p_tx_[0][0] == nullptr || d_p2p_tx_[1][0] == nullptr ||
+        d_p2p_flag_[0] == nullptr || d_p2p_flag_[1] == nullptr)
+        return false;
+    const int64_t my_t0 = (rank == 0) ? sp_split : 0;
+    const int64_t my_tn = (rank == 0) ? (T - sp_split) : sp_split;
+    const int64_t peer_t0 = (rank == 0) ? 0 : sp_split;
+    const int64_t peer_tn = (rank == 0) ? sp_split : (T - sp_split);
+    const int64_t my_elems = my_tn * N;
+    const int64_t peer_elems = peer_tn * N;
+    if (my_elems <= 0 || peer_elems <= 0 || my_elems > p2p_pipe_elems_ || peer_elems > p2p_pipe_elems_)
+        return false;
+    const size_t my_bytes = (size_t) my_elems * sizeof(uint16_t);
+    const uint16_t* const my_src = mixed_h + my_t0 * N;
+    const uint32_t cur_step = ++step;
+    const int b = (int) (cur_step & 1u);
+    void* const peer_dst = d_p2p_tx_[1 - rank][b];
+    if ((((uintptr_t) my_src | (uintptr_t) peer_dst | my_bytes) & 15u) != 0)
+        return false;
+    flag_dirty_ = true;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const size_t n16 = (my_bytes + 15u) >> 4;
+    const int push_blocks = (int) ((n16 + 255u) / 256u < 256u ? (n16 + 255u) / 256u : 256u);
+    tp_push_bytes_kernel<<<push_blocks > 0 ? push_blocks : 1, 256, 0, cs>>>(
+        reinterpret_cast<const uint8_t*>(my_src), reinterpret_cast<uint8_t*>(peer_dst), my_bytes);
+    tp_barrier_kernel<<<1, 1, 0, cs>>>(d_p2p_flag_[1 - rank], d_p2p_flag_[rank], cur_step);
+    const int64_t pn8 = (peer_elems + 7) >> 3;
+    const int unpack_blocks = (int) ((pn8 + 255) / 256 < 256 ? (pn8 + 255) / 256 : 256);
+    tp_unpack_f16_to_mixed_kernel<<<unpack_blocks > 0 ? unpack_blocks : 1, 256, 0, cs>>>(
+        reinterpret_cast<const __half*>(d_p2p_tx_[rank][b]),
+        reinterpret_cast<__half*>(mixed_h + peer_t0 * N),
+        reinterpret_cast<__nv_bfloat16*>(mixed_bf + peer_t0 * N),
+        mixed != nullptr ? (mixed + peer_t0 * N) : nullptr, peer_elems);
+    return true;
 }
 
 void TpComm::allreduce_add_large(float* local_buf, int64_t n_elems, uint32_t& step, int rank, void* stream) {
