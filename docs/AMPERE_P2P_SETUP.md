@@ -213,7 +213,9 @@ strata serve: STRATA_TP2=1 ready: CUDA0 (...) + CUDA1 (...) = ~10,000+ total res
 - **已开启 32 GiB ReBAR 时出现 P2P 全零或 `remoteWMBoxLocalAddr` 报错？**
   在 `595.99.02` 驱动下，若已扩容至 `32 GiB` BAR1，请勿设置 `RMForceStaticBar1=0`（改用原生 Static BAR1 模式即可稳定 P2P）。
 - **开源内核模块（GSP）+ `--kv-resident` 超长上下文流式搬运时出现无 AER 的 `Xid 79 (GPU has fallen off the bus)`？**
-  在高并发 Copy Engine 双向 DMA（如 PCIe 3.0 / 32 GiB ReBAR / 615.x 开源驱动 + `dynbar1-p2p`）下，`kv_unstage_to_host` 的 D2H Copy Engine DMA 可能与 H2D/P2P 叠加触发 GSP-RM 掉卡。设置 **`STRATA_KV_HOST_DMA=0`**（改由 kernel 直接写入 mapped host RAM）即可彻底规避，实测 400K+ 上下文 0 Xid 且吞吐几乎无损（参见 Issue #6）。
+  在高并发 Copy Engine 双向 DMA（如 PCIe 3.0 / 32 GiB ReBAR / 615.x 开源驱动 + `dynbar1-p2p`）下，prefill 阶段 `kv_unstage_to_host`（D2H）与 `kv_stage_from_host`（H2D，单笔可达 150–250 MB）可能与 H2D/P2P 叠加触发 GSP-RM 掉卡。可用以下组合按需隔离或完全绕过 Copy Engine（默认行为不变，参见 Issue #6）：
+  - **双向完全绕过 Copy Engine**：`STRATA_KV_HOST_DMA=0 STRATA_KV_HOST_DMA_READ=0`（D2H 由 append kernel 直接写，H2D 由 SM `uint4` kernel 直接从 mapped pinned host 读入 VRAM）；
+  - **保留 CE 但拆小事务并串行化**：`STRATA_KV_HOST_DMA_CHUNK_MIB=4`（将巨型 `cudaMemcpyAsync` 拆为 4 MiB 小块并逐块 `cudaStreamSynchronize`，硬限制在途 CE 事务数 = 1）。
 - **`insmod nvidia.ko` 报 `Unknown symbol ecc_*`？**
   先执行 `sudo modprobe ecc ecdh_generic`。
 - **`rmmod nvidia` 报 `Module nvidia is in use`？**
@@ -224,4 +226,6 @@ strata serve: STRATA_TP2=1 ready: CUDA0 (...) + CUDA1 (...) = ~10,000+ total res
   - `STRATA_DF2_PROB_SAMPLE=0`：关闭 DFlash2 图内概率拒收采样
   - `STRATA_LOOP_PROF_WEIGHT=0`：关闭 `v1.9.1` Looped `16..31` 层 `T` 加权专家重排
   - `STRATA_LOOP_FP16=1`：实验性 FP16 LoRA 权重（默认 `0`，严守原生 FP32 无损）
-  - `STRATA_KV_HOST_DMA=0`：`--kv-resident` 场景关闭 prefill Copy Engine D2H DMA，规避开源驱动/GSP 超长上下文 `Xid 79` 掉总线
+  - `STRATA_KV_HOST_DMA=0`：`--kv-resident` 场景关闭 prefill D2H Copy Engine DMA（改由 kernel 直接写入 mapped host RAM）
+  - `STRATA_KV_HOST_DMA_READ=0`：`--kv-resident` 场景关闭 prefill/ring H2D Copy Engine DMA（改由 SM `uint4` kernel 直接从 mapped host 读入 VRAM，配合 `STRATA_KV_HOST_DMA=0` 实现双向零 CE）
+  - `STRATA_KV_HOST_DMA_CHUNK_MIB=4`：将 KV 流式 `cudaMemcpyAsync` 拆为指定 MiB 小块并逐块 `cudaStreamSynchronize`，限制在途 CE 事务数 = 1

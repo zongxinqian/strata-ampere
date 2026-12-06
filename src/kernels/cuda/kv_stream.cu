@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
@@ -194,6 +195,76 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
         table[i] = (int32_t) (i % n_slots);
 }
 
+// #6: SM-driven H2D copy from mapped pinned host KV into VRAM staging/ring pools, bypassing the Copy Engine
+// completely (enabled via STRATA_KV_HOST_DMA_READ=0).
+__global__ void bytes_copy_kernel(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t bytes) {
+    const size_t i0 = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t st = (size_t) gridDim.x * blockDim.x;
+    if ((((uintptr_t) dst | (uintptr_t) src) & 15u) == 0) {
+        const size_t n16 = bytes >> 4;
+        const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src);
+        uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
+        for (size_t i = i0; i < n16; i += st) d4[i] = s4[i];
+        const size_t tail0 = n16 << 4;
+        for (size_t i = tail0 + i0; i < bytes; i += st) dst[i] = src[i];
+    } else {
+        for (size_t i = i0; i < bytes; i += st) dst[i] = src[i];
+    }
+}
+
+bool kv_host_dma_read_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_KV_HOST_DMA_READ");
+        const bool use_ce = !(e != nullptr && e[0] == '0');
+        if (!use_ce)
+            std::fprintf(stderr, "strata: kv_stream: STRATA_KV_HOST_DMA_READ=0 active (SM uint4 kernel H2D, Copy Engine bypassed)\n");
+        return use_ce;
+    }();
+    return on;
+}
+
+size_t kv_host_dma_chunk_bytes() {
+    static const size_t chunk = [] {
+        const char* e = std::getenv("STRATA_KV_HOST_DMA_CHUNK_MIB");
+        const long long mib = (e != nullptr && e[0] != '\0') ? std::atoll(e) : 0;
+        if (mib > 0) {
+            std::fprintf(stderr, "strata: kv_stream: STRATA_KV_HOST_DMA_CHUNK_MIB=%lld active (chunked CE DMA + per-chunk stream sync)\n", mib);
+            return (size_t) mib << 20;
+        }
+        return (size_t) 0;
+    }();
+    return chunk;
+}
+
+void kv_copy_ce(void* dst, const void* src, size_t bytes, cudaStream_t cs, const char* what) {
+    if (bytes == 0) return;
+    const size_t chunk = kv_host_dma_chunk_bytes();
+    if (chunk == 0) {
+        if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, cs) != cudaSuccess) check(what);
+        return;
+    }
+    for (size_t off = 0; off < bytes; off += chunk) {
+        const size_t n = std::min(chunk, bytes - off);
+        if (cudaMemcpyAsync(static_cast<uint8_t*>(dst) + off, static_cast<const uint8_t*>(src) + off,
+                            n, cudaMemcpyDefault, cs) != cudaSuccess)
+            check(what);
+        if (cudaStreamSynchronize(cs) != cudaSuccess) check(what);
+    }
+}
+
+void kv_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_t cs, const char* what) {
+    if (bytes == 0) return;
+    if (!kv_host_dma_read_on()) {
+        constexpr int kThreads = 256;
+        const size_t work = (bytes + 15) >> 4;
+        const int blocks = (int) std::min<size_t>(256, std::max<size_t>(1, (work + kThreads - 1) / kThreads));
+        bytes_copy_kernel<<<blocks, kThreads, 0, cs>>>(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), bytes);
+        check(what);
+        return;
+    }
+    kv_copy_ce(dst, src, bytes, cs, what);
+}
+
 }  // namespace
 
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
@@ -244,9 +315,8 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
         for (int a = 0; a < r.n; ++a)
-            if (cudaMemcpyAsync(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a], (size_t) (run * r.len[a]),
-                                cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
-                check("ring restore");
+            kv_copy_h2d(r.dst[a] + sl * r.len[a], r.src[a] + b * r.len[a], (size_t) (run * r.len[a]),
+                        (cudaStream_t) stream, "ring restore");
         b += run;
     }
 }
@@ -256,9 +326,7 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
     for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
-                            (cudaStream_t) stream) != cudaSuccess)
-            check("stage");
+        kv_copy_h2d(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), (cudaStream_t) stream, "stage");
 }
 
 void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
@@ -266,9 +334,8 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
     if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
     for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
-                            cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
-            check("unstage");
+        kv_copy_ce((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
+                   (cudaStream_t) stream, "unstage");
 }
 
 KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
