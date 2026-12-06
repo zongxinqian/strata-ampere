@@ -520,16 +520,39 @@ __global__ void tp_wait_flag_kernel(volatile uint32_t* __restrict__ flag, uint32
 __global__ void __launch_bounds__(512)
 tp_qsa_push_sel_dec_kernel(const int32_t* __restrict__ src, int32_t* __restrict__ peer_dst,
                            int n_ints, volatile uint32_t* __restrict__ peer_flag, uint32_t sig_val) {
-    const int n4 = n_ints >> 2;
-    const uint4* s4 = reinterpret_cast<const uint4*>(src);
-    uint4* d4 = reinterpret_cast<uint4*>(peer_dst);
-    for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) store_wt_u4(d4 + i, s4[i]);
-    for (int i = (n4 << 2) + (int) threadIdx.x; i < n_ints; i += (int) blockDim.x) {
+    // Handle arbitrary 4-byte alignment (cap_ = 2051 is odd, so G=2 grp=1 starts at non-16B-aligned tb * cap_).
+    const uintptr_t s_mod = reinterpret_cast<uintptr_t>(src) & 15u;
+    const uintptr_t d_mod = reinterpret_cast<uintptr_t>(peer_dst) & 15u;
+    if (s_mod == d_mod && (s_mod & 3u) == 0u) {
+        const int head = s_mod == 0u ? 0 : (int) ((16u - s_mod) >> 2);
+        const int h = head < n_ints ? head : n_ints;
+        for (int i = (int) threadIdx.x; i < h; i += (int) blockDim.x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-        asm volatile("st.global.wt.u32 [%0], %1;" :: "l"(peer_dst + i), "r"((uint32_t) src[i]) : "memory");
+            asm volatile("st.global.wt.u32 [%0], %1;" :: "l"(peer_dst + i), "r"((uint32_t) src[i]) : "memory");
 #else
-        *(volatile int32_t*) (peer_dst + i) = src[i];
+            *(volatile int32_t*) (peer_dst + i) = src[i];
 #endif
+        }
+        const int rem = n_ints - h;
+        const int n4 = rem >> 2;
+        const uint4* s4 = reinterpret_cast<const uint4*>(src + h);
+        uint4* d4 = reinterpret_cast<uint4*>(peer_dst + h);
+        for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) store_wt_u4(d4 + i, s4[i]);
+        for (int i = h + (n4 << 2) + (int) threadIdx.x; i < n_ints; i += (int) blockDim.x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            asm volatile("st.global.wt.u32 [%0], %1;" :: "l"(peer_dst + i), "r"((uint32_t) src[i]) : "memory");
+#else
+            *(volatile int32_t*) (peer_dst + i) = src[i];
+#endif
+        }
+    } else {
+        for (int i = (int) threadIdx.x; i < n_ints; i += (int) blockDim.x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+            asm volatile("st.global.wt.u32 [%0], %1;" :: "l"(peer_dst + i), "r"((uint32_t) src[i]) : "memory");
+#else
+            *(volatile int32_t*) (peer_dst + i) = src[i];
+#endif
+        }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -560,12 +583,26 @@ tp_qsa_recv_sel_dec_kernel(const int32_t* __restrict__ my_src, int32_t* __restri
 #endif
     }
     __syncthreads();
-    const int n4 = n_ints >> 2;
-    const uint4* s4 = reinterpret_cast<const uint4*>(my_src);
-    uint4* d4 = reinterpret_cast<uint4*>(dst);
-    for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) d4[i] = load_cv_u4(s4 + i);
-    for (int i = (n4 << 2) + (int) threadIdx.x; i < n_ints; i += (int) blockDim.x) {
-        dst[i] = ((const volatile int32_t*) my_src)[i];
+    const uintptr_t s_mod = reinterpret_cast<uintptr_t>(my_src) & 15u;
+    const uintptr_t d_mod = reinterpret_cast<uintptr_t>(dst) & 15u;
+    if (s_mod == d_mod && (s_mod & 3u) == 0u) {
+        const int head = s_mod == 0u ? 0 : (int) ((16u - s_mod) >> 2);
+        const int h = head < n_ints ? head : n_ints;
+        for (int i = (int) threadIdx.x; i < h; i += (int) blockDim.x) {
+            dst[i] = ((const volatile int32_t*) my_src)[i];
+        }
+        const int rem = n_ints - h;
+        const int n4 = rem >> 2;
+        const uint4* s4 = reinterpret_cast<const uint4*>(my_src + h);
+        uint4* d4 = reinterpret_cast<uint4*>(dst + h);
+        for (int i = (int) threadIdx.x; i < n4; i += (int) blockDim.x) d4[i] = load_cv_u4(s4 + i);
+        for (int i = h + (n4 << 2) + (int) threadIdx.x; i < n_ints; i += (int) blockDim.x) {
+            dst[i] = ((const volatile int32_t*) my_src)[i];
+        }
+    } else {
+        for (int i = (int) threadIdx.x; i < n_ints; i += (int) blockDim.x) {
+            dst[i] = ((const volatile int32_t*) my_src)[i];
+        }
     }
     if (reset_after) {
         __syncthreads();

@@ -1527,10 +1527,28 @@ void ExpertPool::dep_task(int i) {
         dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);
         return;
     }
-    const int j = i - ngu;
-    const int e = j / dep_k_dn_, p = j % dep_k_dn_;
+    (void) (i - ngu);
+    int e = -1, p = -1;
+    for (;;) {
+        bool any_left = false;
+        for (int cand = 0; cand < dep_nb_; ++cand) {
+            DepExpert& dc = dep_[(size_t) cand];
+            if (dc.dn_next.load(std::memory_order_relaxed) >= dep_k_dn_) continue;
+            any_left = true;
+            if (dc.gu_left.load(std::memory_order_acquire) == 0) {
+                const int claimed = dc.dn_next.fetch_add(1, std::memory_order_relaxed);
+                if (claimed < dep_k_dn_) {
+                    e = cand;
+                    p = claimed;
+                    break;
+                }
+            }
+        }
+        if (e >= 0 || !any_left) break;
+        strata_cpu_pause();
+    }
+    if (e < 0) return;
     DepExpert& d = dep_[(size_t) e];
-    while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     if (!dep_fuse_hq_) {
@@ -2100,6 +2118,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             for (int e = 0; e < nb; ++e) {
                 dep_[(size_t) e].gu_left.store(dep_k_gu_, std::memory_order_relaxed);
                 dep_[(size_t) e].quant.store(0, std::memory_order_relaxed);
+                dep_[(size_t) e].dn_next.store(0, std::memory_order_relaxed);
             }
             dep_total_ = dep_n_act_ + nb * (dep_k_gu_ + dep_k_dn_);
             njobs_ = dep_total_;

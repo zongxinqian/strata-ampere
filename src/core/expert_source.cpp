@@ -5506,6 +5506,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     {
         const auto b0 = std::chrono::steady_clock::now();
         if (njobs > 0) {
+            // Schedule heaviest multi-token cold experts first so wide speculative windows do not tail-stall workers.
+            if (njobs > 2) {
+                std::sort(d.jobs_multi.data(), d.jobs_multi.data() + njobs,
+                          [](const ExpertJobMulti& a, const ExpertJobMulti& b) { return a.nt > b.nt; });
+            }
             if (native) d.pool->run_split_multi_native(lay.fmt[(size_t) d.layers], d.jobs_multi.data(), njobs, arithmetic);
             else d.pool->run_split_multi(d.jobs_multi.data(), njobs);
             ++d.cold_batches;

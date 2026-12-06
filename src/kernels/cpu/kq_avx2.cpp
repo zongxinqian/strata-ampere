@@ -304,19 +304,69 @@ void q5_1_dot(const block_q5_1* x, int nb, const void* const* act,
         if (ib + 4 < nb) _mm_prefetch((const char*) &x[ib + 4], _MM_HINT_T0);
         float xd, xm;
         half_pair(&x[ib], xd, xm);
-        const __m256 dx = _mm256_set1_ps(xd);
         const __m256i qx = _mm256_or_si256(bytes_from_nibbles_32(x[ib].qs, low_mask),
                                            _mm256_and_si256(bytes_from_bits_32(x[ib].qh, shuf_mask, bit_mask, minus1), m10));
         for (int t = 0; t < NT; ++t) {
             const block_q8_1* y = (const block_q8_1*) act[t] + ib;
             summs[t] += xm * ys[t][ib];
-            const __m256 dy = _mm256_set1_ps(yd[t][ib]);
+            const __m256 d = _mm256_set1_ps(xd * yd[t][ib]);
             const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
             const __m256 q = mul_sum_us8_pairs_float(qx, qy, ones);
-            acc[t] = _mm256_fmadd_ps(q, _mm256_mul_ps(dx, dy), acc[t]);
+            acc[t] = _mm256_fmadd_ps(q, d, acc[t]);
         }
     }
     for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]) + summs[t];
+}
+
+// ---- Q5_1 x Q8_1: Zen 2 2-row x 2-token zero-spill microkernel (43/48 layers in UD-Q4_K_XL, 4 FMA pipes, 2x fewer L1d act loads, 100% bit-exact)
+static void q5_1_dot_2r_nt2(const block_q5_1* x0, const block_q5_1* x1,
+                            int nb, const void* const* act,
+                            const float yd[][kSmallNb32], const float ys[][kSmallNb32], float res[2][2]) {
+    const __m256i shuf_mask = _mm256_load_si256((const __m256i*) kShufBits32);
+    const __m256i bit_mask = _mm256_load_si256((const __m256i*) kBitMask32);
+    const __m256i minus1 = _mm256_set1_epi64x(-1);
+    const __m256i low_mask = _mm256_set1_epi8(0x0F);
+    const __m256i m10 = _mm256_set1_epi8(0x10);
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(),
+           a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+    float m00 = 0.0f, m01 = 0.0f, m10s = 0.0f, m11 = 0.0f;
+    const block_q8_1* y0 = (const block_q8_1*) act[0];
+    const block_q8_1* y1 = (const block_q8_1*) act[1];
+    for (int ib = 0; ib < nb; ++ib) {
+        if (ib + 4 < nb) {
+            _mm_prefetch((const char*) &x0[ib + 4], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x1[ib + 4], _MM_HINT_T0);
+        }
+        const float yd0 = yd[0][ib], yd1 = yd[1][ib];
+        const float ys0 = ys[0][ib], ys1 = ys[1][ib];
+        const __m256i qy0 = _mm256_loadu_si256((const __m256i*) y0[ib].qs);
+        const __m256i qy1 = _mm256_loadu_si256((const __m256i*) y1[ib].qs);
+        {
+            float xd, xm;
+            half_pair(&x0[ib], xd, xm);
+            m00 += xm * ys0;
+            m01 += xm * ys1;
+            const __m256i qx = _mm256_or_si256(bytes_from_nibbles_32(x0[ib].qs, low_mask),
+                                               _mm256_and_si256(bytes_from_bits_32(x0[ib].qh, shuf_mask, bit_mask, minus1), m10));
+            a00 = _mm256_fmadd_ps(mul_sum_us8_pairs_float(qx, qy0, ones), _mm256_set1_ps(xd * yd0), a00);
+            a01 = _mm256_fmadd_ps(mul_sum_us8_pairs_float(qx, qy1, ones), _mm256_set1_ps(xd * yd1), a01);
+        }
+        {
+            float xd, xm;
+            half_pair(&x1[ib], xd, xm);
+            m10s += xm * ys0;
+            m11  += xm * ys1;
+            const __m256i qx = _mm256_or_si256(bytes_from_nibbles_32(x1[ib].qs, low_mask),
+                                               _mm256_and_si256(bytes_from_bits_32(x1[ib].qh, shuf_mask, bit_mask, minus1), m10));
+            a10 = _mm256_fmadd_ps(mul_sum_us8_pairs_float(qx, qy0, ones), _mm256_set1_ps(xd * yd0), a10);
+            a11 = _mm256_fmadd_ps(mul_sum_us8_pairs_float(qx, qy1, ones), _mm256_set1_ps(xd * yd1), a11);
+        }
+    }
+    res[0][0] = hsum_float_8(a00) + m00;
+    res[0][1] = hsum_float_8(a01) + m01;
+    res[1][0] = hsum_float_8(a10) + m10s;
+    res[1][1] = hsum_float_8(a11) + m11;
 }
 
 // ---- Q8_0 x Q8_0: single-row sequential DRAM stream, hoisted yd + hoisted ones
@@ -532,6 +582,72 @@ static void q4k_dot_4r_nt1(const block_q4_K* x0, const block_q4_K* x1,
     }
 }
 
+// ---- Q4_K x Q8_K: Zen 2 2-row x 2-token zero-spill microkernel (43/48 layers gate/up for NT=2; 100% bit-exact)
+static void q4k_dot_2r_nt2(const block_q4_K* x0, const block_q4_K* x1, int nb, const void* const* act,
+                           const __m128i q8s[][kSmallNbK], const float yd[][kSmallNbK], float res[2][2]) {
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    const block_q4_K* xs[2] = {x0, x1};
+    __m256 acc[2][2] = {{_mm256_setzero_ps(), _mm256_setzero_ps()},
+                        {_mm256_setzero_ps(), _mm256_setzero_ps()}};
+    __m128 acc_m[2][2] = {{_mm_setzero_ps(), _mm_setzero_ps()},
+                          {_mm_setzero_ps(), _mm_setzero_ps()}};
+    for (int i = 0; i < nb; ++i) {
+        if (i + 2 < nb) {
+            _mm_prefetch((const char*) &x0[i + 2], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x0[i + 2] + 64, _MM_HINT_T0);
+            _mm_prefetch((const char*) &x1[i + 2], _MM_HINT_T0);
+            _mm_prefetch((const char*) &x1[i + 2] + 64, _MM_HINT_T0);
+        }
+        const float yd0 = yd[0][i], yd1 = yd[1][i];
+        const __m128i q8s0 = q8s[0][i], q8s1 = q8s[1][i];
+        float xd[2];
+        __m256i scales[2];
+        for (int r = 0; r < 2; ++r) {
+            float xdmin;
+            half_pair(&xs[r][i], xd[r], xdmin);
+            __m128i mins;
+            unpack_k4_scales_mins(xs[r][i].scales, scales[r], mins);
+            acc_m[r][0] = _mm_fmadd_ps(_mm_set1_ps(-yd0 * xdmin), _mm_cvtepi32_ps(_mm_madd_epi16(mins, q8s0)), acc_m[r][0]);
+            acc_m[r][1] = _mm_fmadd_ps(_mm_set1_ps(-yd1 * xdmin), _mm_cvtepi32_ps(_mm_madd_epi16(mins, q8s1)), acc_m[r][1]);
+        }
+        __m256i sumi[2][2] = {{_mm256_setzero_si256(), _mm256_setzero_si256()},
+                              {_mm256_setzero_si256(), _mm256_setzero_si256()}};
+        const int off = i * (int) sizeof(block_q8_K) + (int) offsetof(block_q8_K, qs);
+        for (int j = 0; j < QK_K / 64; ++j) {
+            const int qoff = off + 64 * j;
+            const __m256i q8l0 = _mm256_loadu_si256((const __m256i*) ((const uint8_t*) act[0] + qoff));
+            const __m256i q8h0 = _mm256_loadu_si256((const __m256i*) ((const uint8_t*) act[0] + qoff + 32));
+            const __m256i q8l1 = _mm256_loadu_si256((const __m256i*) ((const uint8_t*) act[1] + qoff));
+            const __m256i q8h1 = _mm256_loadu_si256((const __m256i*) ((const uint8_t*) act[1] + qoff + 32));
+            const __m256i sh_l = get_scale_shuffle_k4(2 * j + 0);
+            const __m256i sh_h = get_scale_shuffle_k4(2 * j + 1);
+            for (int r = 0; r < 2; ++r) {
+                const __m256i q4bits = _mm256_loadu_si256((const __m256i*) (xs[r][i].qs + 32 * j));
+                const __m256i q4l = _mm256_and_si256(q4bits, m4);
+                const __m256i q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
+                const __m256i sl = _mm256_shuffle_epi8(scales[r], sh_l);
+                const __m256i sh = _mm256_shuffle_epi8(scales[r], sh_h);
+                sumi[r][0] = _mm256_add_epi32(sumi[r][0], _mm256_madd_epi16(sl, _mm256_maddubs_epi16(q4l, q8l0)));
+                sumi[r][0] = _mm256_add_epi32(sumi[r][0], _mm256_madd_epi16(sh, _mm256_maddubs_epi16(q4h, q8h0)));
+                sumi[r][1] = _mm256_add_epi32(sumi[r][1], _mm256_madd_epi16(sl, _mm256_maddubs_epi16(q4l, q8l1)));
+                sumi[r][1] = _mm256_add_epi32(sumi[r][1], _mm256_madd_epi16(sh, _mm256_maddubs_epi16(q4h, q8h1)));
+            }
+        }
+        for (int r = 0; r < 2; ++r) {
+            acc[r][0] = _mm256_fmadd_ps(_mm256_set1_ps(yd0 * xd[r]), _mm256_cvtepi32_ps(sumi[r][0]), acc[r][0]);
+            acc[r][1] = _mm256_fmadd_ps(_mm256_set1_ps(yd1 * xd[r]), _mm256_cvtepi32_ps(sumi[r][1]), acc[r][1]);
+        }
+    }
+    for (int r = 0; r < 2; ++r) {
+        for (int t = 0; t < 2; ++t) {
+            __m128 m = acc_m[r][t];
+            m = _mm_add_ps(m, _mm_movehl_ps(m, m));
+            m = _mm_add_ss(m, _mm_movehdup_ps(m));
+            res[r][t] = hsum_float_8(acc[r][t]) + _mm_cvtss_f32(m);
+        }
+    }
+}
+
 // ---- Q5_K x Q8_K: Zen 2 4-row x 1-token microkernel (5/48 layers gate/up, 100% bit-exact)
 static void q5k_dot_4r_nt1(const block_q5_K* x0, const block_q5_K* x1,
                            const block_q5_K* x2, const block_q5_K* x3,
@@ -655,6 +771,20 @@ inline void kq256_k_tile(int type, const uint8_t* w, size_t row_bytes, int nb, c
                 for (int k = 0; k < 4; ++k) out_t0[0][r + k] = s4[k];
             }
         }
+    } else if (m == 2 && type == 12 && kq256_4r_on()) {
+        float s22[2][2];
+        for (; r + 2 <= rb1; r += 2) {
+            q4k_dot_2r_nt2((const block_q4_K*) (w + (size_t) (r + 0) * row_bytes),
+                           (const block_q4_K*) (w + (size_t) (r + 1) * row_bytes),
+                           nb, act_t0, q8s, yd, s22);
+            if constexpr (SwiGLU) {
+                tmp[0][r - rb + 0] = s22[0][0]; tmp[1][r - rb + 0] = s22[0][1];
+                tmp[0][r - rb + 1] = s22[1][0]; tmp[1][r - rb + 1] = s22[1][1];
+            } else {
+                out_t0[0][r + 0] = s22[0][0]; out_t0[1][r + 0] = s22[0][1];
+                out_t0[0][r + 1] = s22[1][0]; out_t0[1][r + 1] = s22[1][1];
+            }
+        }
     }
     for (; r < rb1; ++r) {
         const uint8_t* row = w + (size_t) r * row_bytes;
@@ -739,6 +869,15 @@ inline void kq256_down_tile(int type, const uint8_t* w, size_t row_bytes, int nb
                                         (const block_q5_1*) (w + (size_t) (r + 3) * row_bytes),
                                         nb, act_tb[t0], yd[t0], ys[t0], s4);
                         for (int k = 0; k < 4; ++k) out_tb[t0][r + k] = s4[k];
+                    }
+                } else if (m == 2) {
+                    float s22[2][2];
+                    for (; r + 2 <= rb1; r += 2) {
+                        q5_1_dot_2r_nt2((const block_q5_1*) (w + (size_t) (r + 0) * row_bytes),
+                                        (const block_q5_1*) (w + (size_t) (r + 1) * row_bytes),
+                                        nb, act_tb + t0, yd + t0, ys + t0, s22);
+                        out_tb[t0 + 0][r + 0] = s22[0][0]; out_tb[t0 + 1][r + 0] = s22[0][1];
+                        out_tb[t0 + 0][r + 1] = s22[1][0]; out_tb[t0 + 1][r + 1] = s22[1][1];
                     }
                 }
             } else if (m == 1) {

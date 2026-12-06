@@ -18,7 +18,8 @@ namespace strata::spec {
 
 class SuffixDrafter {
 public:
-    static constexpr int WAYS = 4;
+    static constexpr int WAYS = 8;
+    static constexpr int WAYS6 = 6;
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 
@@ -54,12 +55,20 @@ private:
         uint32_t pos[WAYS] = {};      // end positions, most recent first
         uint8_t n = 0;
     };
+    struct Slot6 {
+        uint64_t key = 0;             // 6-gram hash + 1 (0 = empty, immune to common-trigram eviction across 262K)
+        uint32_t pos[WAYS6] = {};     // end positions, most recent first
+        uint8_t n = 0;
+    };
     Slot* find_slot(uint64_t key, bool insert);
+    Slot6* find_slot6(uint64_t key, bool insert);
     uint64_t key_at(size_t end) const;
+    uint64_t key6_at(size_t end) const;
 
     int min_match_, max_match_;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
+    std::vector<Slot6> table6_;
     size_t mask_ = 0;
     int last_match_ = 0;
 };

@@ -32,7 +32,7 @@
     "--adapt-every",
     "1",
     "--spec",
-    "8",
+    "10",
     "--pcie-frac",
     "0",
     "--aux-cpus",
@@ -48,7 +48,7 @@
     "--pool-cores",
     "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22",
     "--adapt-decay",
-    "0.92",
+    "0.96",
     "--adapt-min-gain",
     "0.5",
     "--draft",
@@ -64,7 +64,7 @@
   ],
   "user_args": [
     "--spec",
-    "8",
+    "10",
     "--draft-conf",
     "0.50"
   ],
@@ -138,7 +138,6 @@
     "STRATA_DF2_HEAD_TP2": "1",
     "STRATA_DF2_KV_BF16": "1",
     "STRATA_DF2_TREE": "1",
-    "STRATA_DF2_GEMM4": "26",
     "STRATA_TP_FUSE_PF_AR": "1",
     "STRATA_PLE_COMPACT": "1",
     "STRATA_PLE_COPY_STREAM": "1",
@@ -168,7 +167,11 @@
     "STRATA_HC_BF16TC": "0",
     "STRATA_DENSE_I8_TC_SHAPE_GATE": "0",
     "STRATA_LOOP_FP16": "1",
-    "STRATA_TP_SP_HC": "1"
+    "STRATA_TP_SP_HC": "1",
+    "STRATA_SPLIT_MIN_T": "6",
+    "STRATA_ADAPT_XLAYER": "1",
+    "STRATA_ADAPT_MIN_U_DEAD": "1.0",
+    "STRATA_IDX_FP16": "0"
   },
   "gpu": [
     0,

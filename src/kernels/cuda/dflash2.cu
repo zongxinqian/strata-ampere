@@ -908,15 +908,15 @@ __global__ void __launch_bounds__(WARPS * 32) gemm4_tc_kernel(Df2Segs segs, cons
         }
 #pragma unroll
         for (int i = tid; i < 128; i += WARPS * 32) {
-            const int c = i >> 4, off16 = i & 15;
-            df2_cp_async_16(&stg[s].X[c][off16 * 4], xq + (size_t) c * (size_t) n_in + (size_t) ht * 256 + (size_t) off16 * 16);
+            const int c = i >> 4, cr = c < ncols ? c : 0, off16 = i & 15;
+            df2_cp_async_16(&stg[s].X[c][off16 * 4], xq + (size_t) cr * (size_t) n_in + (size_t) ht * 256 + (size_t) off16 * 16);
         }
         if (tid < 16) {
-            const int c = tid >> 1, sub = tid & 1;
-            df2_cp_async_16(&stg[s].Xd[c][sub * 4], xd + (size_t) c * (size_t) nb + (size_t) ht * 8 + (size_t) sub * 4);
+            const int c = tid >> 1, cr = c < ncols ? c : 0, sub = tid & 1;
+            df2_cp_async_16(&stg[s].Xd[c][sub * 4], xd + (size_t) cr * (size_t) nb + (size_t) ht * 8 + (size_t) sub * 4);
         } else if (tid < 32 && xsum_pack != nullptr) {
-            const int j = tid - 16, c = j >> 1, sub = j & 1;
-            df2_cp_async_16(&stg[s].Xsum[c][sub * 4], xsum_pack + (size_t) c * (size_t) nb + (size_t) ht * 8 + (size_t) sub * 4);
+            const int j = tid - 16, c = j >> 1, cr = c < ncols ? c : 0, sub = j & 1;
+            df2_cp_async_16(&stg[s].Xsum[c][sub * 4], xsum_pack + (size_t) cr * (size_t) nb + (size_t) ht * 8 + (size_t) sub * 4);
         }
         df2_cp_async_commit();
     };
@@ -1893,7 +1893,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         int v4 = g_gemm_variant != 0 ? g_gemm_variant
                  : tune4 >= 10       ? tune4
                  : tune4 != 0        ? 1
-                 : (ncols == 8 && df2_q4_tc_supported()) ? (rows >= 2048 ? 50 : 51)
+                 : (ncols >= 4 && df2_q4_tc_supported()) ? (rows >= 2048 ? 50 : 51)
                                                          : DF2_Q4_AUTO(rows);
 #define DF2_ROWS4_CASE(V, W, R, U) case V: gemm4_rows_kernel<W, R, U><<<(rows / 8) * (8 / R) / W, W * 32, 0, st>>>(segs, xqp, xd, xsum, n_in, ncols); break;
         switch (v4) {

@@ -465,6 +465,7 @@ private:
     struct DepExpert {
         alignas(64) std::atomic<int> gu_left{0};
         std::atomic<int> quant{0};
+        std::atomic<int> dn_next{0};
     };
     std::unique_ptr<DepExpert[]> dep_;
     bool dep_on_ = true;
