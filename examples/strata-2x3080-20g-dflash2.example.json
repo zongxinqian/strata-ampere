@@ -24,9 +24,9 @@
     "--prompt-cache",
     "6",
     "--vram-reserve-mib",
-    "608",
+    "704",
     "--vram-reserve-later-mib",
-    "544",
+    "640",
     "--pool-workers",
     "22",
     "--adapt-every",
@@ -176,7 +176,9 @@
     "STRATA_EMB_REUSE_ACCOUNT": "1",
     "STRATA_TP2_PIPESPEC": "1",
     "STRATA_BATCH_SELF_COMMIT": "1",
-    "STRATA_IDX_FP16": "0"
+    "STRATA_IDX_FP16": "1",
+    "STRATA_SELECT_FAST_FP16": "1",
+    "STRATA_TREE_GRAPH_CAP": "4"
   },
   "gpu": [
     0,
