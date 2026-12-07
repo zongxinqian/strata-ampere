@@ -10525,16 +10525,26 @@ int main(int argc, char** argv) {
                     tp1->bslot_bufs.clear();
                     tp1->bslot_ss.clear();
                     bslot_ss.clear();
+#if defined(STRATA_HAVE_DFLASH2)
                     slot_df2.clear();
-                    slot_mtp.clear();
                     batch_df2 = false;
+#endif
+                    {
+                        const strata::core::OnDevice on0(0);
+                        slot_mtp.clear();
+                    }
                     batch_mtp = false;
                     piped_mtp = false;
                     o.batch = 0;
                 } else {
                     for (auto& v : bslot_ss) if ((int) v.size() > fit1) v.resize((size_t) fit1);
+#if defined(STRATA_HAVE_DFLASH2)
                     if (slot_df2.size() > (size_t) fit1) slot_df2.resize((size_t) fit1);
-                    if (slot_mtp.size() > (size_t) fit1) slot_mtp.resize((size_t) fit1);
+#endif
+                    if (slot_mtp.size() > (size_t) fit1) {
+                        const strata::core::OnDevice on0(0);
+                        slot_mtp.resize((size_t) fit1);
+                    }
                     o.batch = fit1;
                 }
             }

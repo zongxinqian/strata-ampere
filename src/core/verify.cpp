@@ -6634,7 +6634,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     }
     const cudaError_t le = cudaGraphLaunch(exec0, cs_);
     if (le != cudaSuccess) {
-        if (tp1_launched_par) { std::string dummy; (void) wait_tp1_launch(dummy); }
+        if (tp1_launched_par) {
+            std::string dummy;
+            if (wait_tp1_launch(dummy)) (void) release_gpu_waits(5000);
+        }
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
         return false;
     }
