@@ -445,6 +445,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    # v2.4 M2 B3 StreamPrefill: 0-ULP sm_86 grouped MoE kernel (compiled WITHOUT -use_fast_math)
+    target_sources(strata_prefill PRIVATE src/prefill/stream_prefill_sm86.cu)
+    target_compile_definitions(strata_prefill PUBLIC STRATA_HAVE_STREAM_PREFILL=1)
+  endif()
   if(STRATA_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
