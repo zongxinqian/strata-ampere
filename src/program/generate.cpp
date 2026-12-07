@@ -5752,6 +5752,11 @@ int main(int argc, char** argv) {
         if (o.mtp_max_t == 0) o.mtp_max_t = o.spec;
         o.spec = std::max(o.spec, std::min(o.lookup_max_t, strata::kernels::kVerifyLongT));
     }
+    // MTP and DFlash2 speculative windows hold at most kVerifyNarrowT (8) rows; clamping mtp_max_t prevents
+    // capturing dead T=9..11 graphs when --spec > 8 is paired with --lookup-max-t / --lookup-sizes.
+    if (o.mtp_max_t > (int) strata::kernels::kVerifyNarrowT) {
+        o.mtp_max_t = (int) strata::kernels::kVerifyNarrowT;
+    }
     // --lookup-chain (opt-in): the MTP keeps its windows; a lookup chained after its drafts may lengthen one by up to K.
     // Sized from the cap actually in force: the suffix block above may already have raised --spec to --spec+2, so sizing
     // from mtp_max_t left K=1 and K=2 with a window identical to not passing the flag at all.

@@ -6219,15 +6219,15 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     evicted = false;
     if (no_window_eviction_ || keep_t < 0) return true;
     const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
-    // Prefer evicting from the inactive loop/bypass graph bank first (even when keep_t == 0 for tree/commit graphs)
-    // so switching T=1 <-> T=2 under tight VRAM reserves (or STRATA_TP_BIG_BAR1=1) never OOMs.
+    const int narrow = std::min<int>(top, (int) strata::kernels::kVerifyNarrowT);
+    // Priority 1: evict rare high-T (T > kVerifyNarrowT, e.g. T=12 lookup) graphs from the inactive loop bank first.
     for (int s = 1; s >= 0; --s) {
-        for (int t = top; t >= 1; --t) {
+        for (int t = top; t > narrow; --t) {
             for (int nr = 0; nr < 2; ++nr) {
                 cudaGraphExec_t& e = nr ? bypass_graphs_.exec_nr[s][t] : bypass_graphs_.exec[s][t];
                 if (e != nullptr) {
                     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-                        err = "verify: synchronizing before bypass graph eviction failed";
+                        err = "verify: synchronizing before high-T bypass graph eviction failed";
                         return false;
                     }
                     cudaGraphExecDestroy(e);
@@ -6239,6 +6239,8 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
             }
         }
     }
+    // Priority 2: evict LRU tree graphs before touching warm T=1..8 linear graphs in the inactive loop bank,
+    // so T=1 <-> T=2 switching avoids 87 ms re-capture stalls; erase the map entry so capture_tree re-captures cleanly.
     {
         auto victim_it = exec_tree_.end();
         for (auto it = exec_tree_.begin(); it != exec_tree_.end(); ++it) {
@@ -6253,9 +6255,28 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
                 return false;
             }
             cudaGraphExecDestroy(victim_it->second.exec);
-            victim_it->second.exec = nullptr;
+            exec_tree_.erase(victim_it);
             evicted = true;
             return true;
+        }
+    }
+    // Priority 3: evict T=1..8 from the inactive loop/bypass bank (widest first, keeping T=1..5 warm longest).
+    for (int s = 1; s >= 0; --s) {
+        for (int t = narrow; t >= 1; --t) {
+            for (int nr = 0; nr < 2; ++nr) {
+                cudaGraphExec_t& e = nr ? bypass_graphs_.exec_nr[s][t] : bypass_graphs_.exec[s][t];
+                if (e != nullptr) {
+                    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+                        err = "verify: synchronizing before bypass graph eviction failed";
+                        return false;
+                    }
+                    cudaGraphExecDestroy(e);
+                    e = nullptr;
+                    (nr ? bypass_graphs_.launched_nr : bypass_graphs_.launched)[s][t] = false;
+                    evicted = true;
+                    return true;
+                }
+            }
         }
     }
     if (keep_t < 1) return true;
