@@ -2,7 +2,7 @@
 
 > **Purpose**: Single source of truth for all past experiments, verified wins, rejected dead-ends (DO NOT REPEAT), `sm_86` hardware utilization gaps, and true from-scratch rewrite opportunities. Start any new optimization session by reading this document.
 >
-> **Last Updated**: 2026-12-02 | **Current Baseline**: `v1.8.0` (Dual RTX 3080 20GB `sm_86` + TR 3960X: `164.96–167.04 tok/s` @ 122K `temp=0` [T2 peak `197.76 tok/s`], `151.64–158.67 tok/s` @ 122K `temp=0.6 pp=1.5` [peak `173.44 tok/s`], `155.91 tok/s` & `799 ms` follow-up TTFT @ **205K** extreme context, `32.01 s` cold 122K prefill [`-3.62 s / -10.2%`], `820 ms` follow-up TTFT [`-12.2%`]).
+> **Last Updated**: 2026-12-08 | **Current Production Baseline**: `v3.0.0` (`dbb436fcc`, Dual RTX 3080 20GB `sm_86` @ 240W + TR 3960X 24C/48T + 128 GiB DDR4-3200: **200K NIAH Prefill `50.72 s` (`3,943 tok/s`, 100% PASS, `-7.52 s / +14.8%` vs v2.3.0)**, **32K Prefill `8.48 s` (`3,862 tok/s`)**, **T=1 warm decode `156.2 tok/s` (`+9.2%` vs v2.4.0)**, **T=1 ⇄ T=2 graph evictions `0`**, **9,600–9,659 resident hot experts**, **4-way concurrent `--batch 4 --draft dflash2` (`PipeSpec Mode A G=2`) `152.6 agg tok/s` (`+26.6%` vs G=1) while keeping `97.7 tok/s` warm solo**, `0` Xid/AER/OOM).
 
 ---
 
@@ -10,18 +10,19 @@
 
 | Component | Spec / Measured Limit | Live Role |
 | :--- | :--- | :--- |
-| **GPUs** | 2× Modded RTX 3080 20GB (`sm_86`, 68 SMs/card, **760 GB/s** GDDR6X/card, **238 TOPS** INT8 Tensor Core vs **~59.5 TOPS** `dp4a` SIMT, `cp.async` supported, 99 KB opt-in smem, 128 KB L1+smem unified) | TP=2 Dense + EP=2 Disjoint Routed MoE (`10,111` resident hot experts across 39.8 GiB VRAM) |
-| **GPU Interconnect** | **50.86 GB/s** full-duplex P2P over PCIe + Dynamic 256 MiB BAR1 (`51 / 256 MiB` used) | 96 BF16 P2P AllReduces/window + sparse MoE push + QSA indexer split |
-| **CPU** | 24-core / 48-thread Zen 2 (physical cores `0..23`, SMT `24..47`, AVX2/FMA/F16C, 16 YMM regs, 32 KB L1d, no AVX-512) | 20 physical workers (`1..20`) for cold MoE misses; Core `0` for OS/CUDA; `23,47` for `--aux-cpus` |
-| **System RAM** | 72 × 1 GiB Static HugePages (`--ple-io ram`, mmap'd ~50 GB cold experts + ~26.8 GB PLE + KV host pool) | Cold MoE weights, host KV streaming pool (`--kv-resident 32768`), PLE table |
-| **Model** | `Qwen3.8-Flash-Next-UD-Q4_K_XL` (`n_embd=2560`, 48 layers: 36 GDN + 12 QSA, `hc=4`, `hc_lr=320`, 512 experts, top-10, `n_ff=640`) + DFlash2 (`--spec 8`, `--draft-conf 0.50`) | Target workload: **128K–201K High-Thinking Agent** (`enable_thinking=True`, `temp=0.6`, `top_p=0.95`, `presence_penalty=1.5`) |
+| **GPUs** | 2× Modded RTX 3080 20GB (`sm_86`, 68 SMs/card, **793.3 GB/s** measured GDDR6X/card = **1,586.7 GB/s** total, **49.8 / 50.5 TOPS/card** = **100.3 TOPS** measured dense `imma m16n8k32` INT8 TC [consumer GA102 1:2 rate-limited — NOT theoretical 238 TOPS!], `240 W` power cap via `nvidia-power-limit.service`, `cp.async`, 99 KB opt-in smem, 128 KB L1+smem unified) | TP=2 Dense + EP=2 Disjoint Routed MoE (`9,600–9,811` resident hot experts across ~39.8 GiB VRAM) |
+| **GPU Interconnect** | **51.79 GB/s** dual PCIe 4.0 x16 H2D (QD=2; degrades to `41.65 GB/s` at QD=4), **50.86 GB/s** full-duplex P2P over 32G ReBAR BAR1 (`72 MiB` VMM pipe, `4.96–16.39 µs` BF16 AR) | 96 BF16 P2P AllReduces/window + sparse MoE push + QSA indexer split + PhaseSwap H2D |
+| **CPU** | AMD Threadripper 3960X 24C/48T Zen 2 (**8 separate 3-core CCXs × 16 MiB private L3 = 128 MiB NON-UNIFIED L3**, 1 NUMA node, AVX2/FMA/F16C, 16 YMM regs, no AVX-512); **79.80 GB/s** HugeTLB DDR4 solo (`76.67 GB/s` 4K), **83.94 GB/s** aggregate CPU (`58.69 GB/s`) + dual H2D (`25.26 GB/s`) contention ceiling | 22 physical workers (`1..22`) for cold MoE misses; Core `0` for OS/CUDA; `23,47` for `--aux-cpus` |
+| **System RAM** | 125.7 GiB DDR4-3200 CL18 (4×32 GiB quad-channel), 72 × 1 GiB Static HugePages (`71.73 GiB` experts + `26.8 GiB` THP PLE + `2.06 GiB` KV host pool + `4.6 GiB` conv cache = `~108 GiB` used, `~10 GiB` free) | Cold MoE weights, host KV streaming pool (`--kv-resident 32768`), PLE table, NVMe conversation spill (`32 GiB`) |
+| **Model** | `Qwen3.8-Flash-Next-UD-Q4_K_XL` (`n_embd=2560`, 48 layers: 36 GDN + 12 QSA, `hc=4`, `hc_lr=320`, 512 experts, top-10, `n_ff=640`, `24,576` experts = `71.73 GiB`, avg `3.07 MiB/expert`) + Loop-Adapter (`T=2` core `[16,32)`, `cd_thinking=1`) + DFlash2 (`q4_0`, `--spec 10`, `--lookup-max-t 12`, `--draft-conf 0.50`) + Vision | Target workloads: **200K–262K High-Thinking (`T=2`) & Fast (`T=1`) Agent**, plus `B=2..4` concurrent batch |
 
-- **Remote repo**: `/home/qianzongxin/strata-0160-mod` (build dir: `build86_w16`, Ninja)
-- **Live service**: `strata@iq3_s` using `/root/Strata-0.1.34/strata-iq3_s.json`
+- **Remote repo**: `/home/qianzongxin/strata-0160-mod` (build dir: `build86`, frozen production releases: `build86_v230/`, `build86_v240/`, `build86_v300/`)
+- **Live service**: `strata@iq3_s.service` using `/root/Strata-0.1.34/strata-iq3_s.json` (rollback backups: `.bak.v230`, `.bak.v240`) + `gpu-arbiter-watchdog.service`
 - **Build & Test**:
-  - `ninja -C build86_w16 strata pool_tasks_test`
+  - `cmake --build build86 --target strata -j 24`
   - `python3 tools/check_cuda_spills.py --cuobjdump /usr/local/cuda-13.1/bin/cuobjdump <obj.o>`
-  - Always verify **100% deterministic parity** (`temp=0, seed=42, --adapt-every 999999, STRATA_ADAPT_NOWAIT=0`) + **multi-run (≥8 turns/arm) 122K & 201K High-Thinking Agent A/B** before shipping anything!
+  - **Weekday Restricted Hours**: STRICTLY FORBIDDEN to touch `192.168.10.91` Mon–Fri `08:00–18:00 BJT`.
+  - Always verify **100% deterministic parity** + **32K/200K NIAH** + **multi-turn unseen A/B** + **`0` Xid/AER/OOM** before shipping anything!
 
 ---
 
@@ -228,8 +229,52 @@ Ranked by **Engineering ROI × Real-World Impact** (assuming full permission to 
 
 ---
 
-## 7. Next-Session Quick-Start Checklist
-1. Check `git status` in `d:\Strata\work\strata-ampere` (committed `v1.7.0` at `f0ccf59`; uncommitted verified keeps: `B3` `STRATA_SPEC_LIVE_COST` in `draft_policy.hpp/cpp`, `B4` `STRATA_ADAPT_IDLE_SWAPS` in `generate.cpp`, lockless/unpinned `gather_raw_iq4nl` in `ngram.cpp`, and 3-engine `STRATA_TP2_COLD_PCT` in `prefill.cpp`, plus this playbook). **Do NOT push to GitHub until user approves.**
-2. Production `/root/Strata-0.1.34/strata-iq3_s.json` now runs the full verified stack: `STRATA_DENSE_I8_TC=1`, `STRATA_IDX_FP16=1`, `STRATA_SPEC_LIVE_COST=1`, `STRATA_ADAPT_IDLE_SWAPS=256`, `STRATA_PREFILL_CPU_SHARE=auto`, `STRATA_TP2_COLD_PCT=67` (+ `PAR_DEP_ACTQ` default ON).
-3. Remaining unattempted target: **Rewrite 4** (`qsa_decode_attn.cu` Union-KV Tensor Core FlashDecoding) and investigating why `ple_land()` CPU wall reports `~80–115 ms` (shared `m.copy` DMA / `ngram_rows` vs page table overhead).
-4. Always validate with: (a) unit test + `check_cuda_spills.py`, (b) 16K/175K deterministic parity (`temp=0`), (c) ≥4–8-turn unseen 175K High-Thinking Agent A/B on `192.168.10.91`. Never ship a microbench/short-val win that regresses unseen end-to-end!
+## 7. `v1.9.0 → v3.0.0` Campaign & Roofline-Lab Ledger (`2026-12-03` – `2026-12-08`)
+
+### 7.1 Verified Production Wins (`v1.9.0 → v3.0.0`, All Merged to `main` & Live on `192.168.10.91`)
+
+| Version / Commit | Optimization | Real-Hardware Measured Impact (`192.168.10.91`) | Parity / Health |
+| :--- | :--- | :--- | :--- |
+| `v1.9.0–v2.3.0` (`eaaf172..1d08372`) | Native TP=2 BAR1 P2P `--loop-adapter` (`T=1 ⇄ T=2` `<think>`-gated LoopCD), 32G ReBAR `72 MiB` 1-shot P2P AR, TP=2 `SP-HC` prefill, FP16 LoRA fastpath, NVMe conversation spill (`32 GiB`), `STRATA_KV_HOST_DMA_READ=0` Xid 79 fix | Full-context `150.15 tok/s` (T=1) / `115.47 tok/s` (T=2) @ 200K, `58.24 s` cold 200K prefill, `0` Xid/AER | 100% Lossless |
+| `v2.4.0` (`9d80bb6..0b428af`) | **M1 `PhaseSwap` Regime 1** (`STRATA_PHASE_SWAP=1`, dual T1/T2 learned profiles, QD=2 `48.3–49.9 GB/s` inter-turn swap, `<1 ms` preemption) + **Prefill `STRATA_PREFILL_RING=32`** + **M4 `PipeSpec Mode A` (`STRATA_TP2_PIPESPEC=1`, G=2 ping-pong)** | Eliminates `-8.0 / -12.7 pp` T1⇄T2 cliff (`2,367` experts swapped in `153 ms` during idle gap); 200K prefill `58.24 → 56.96 s`; multi-agent `B=2..4` `1.45–1.61×` throughput | 100% Lossless, `0` torn slots |
+| `v3.0.0` Cut 4 (`73a1cfb`, `4981281`) | Prune dead `T=9,10` linear graphs when `--lookup-max-t 12` (`~160 MiB/GPU` saved, `-373 ms` startup); fix `evict_window_graph` priority (`kVerifyLongT` inactive high-T → LRU `exec_tree_` w/ map erase → inactive `T=8..1` → active); enable `STRATA_IDX_FP16=1`, `STRATA_TREE_GRAPH_CAP=4`, prod reserves `704/640` (bench `640/576`) | Hot experts `9,490 → 9,659` (`+169` @ 640/576; `~9,600+` prod @ 704/640); `T=1 ⇄ T=2` graph evictions `4 → 0`; T=1 warm decode `143.1 → 156.2 tok/s (+9.2%)`; CPU ms/win `-7.1%` on T2 | 100% Lossless, `0` OOM/evictions |
+| `v3.0.0` Cut 3 (`7e4ee39`) | **FP16 Tensor Core QSA Block Scorer (`STRATA_SELECT_FAST_FP16=1`, `tp_score1_f16_kernel<false>`, `mma.m16n8k16` FP16→FP32)** in `qsa_select.cu` + `STRATA_IDX_FP16=1` (bypasses 55% `3×TF32` fallback cliff at 200K) | **200K NIAH Prefill `56.96 → 50.72 s` (`-6.24 s`, `+12.3%`, `3,943 tok/s`; `-7.52 s / +14.8%` vs v2.3.0)**; 32K `8.63 → 8.48 s`; chunk-7 `qsa select` halved `3,067 → 1,512 ms` (`2.03×`); 32K & 200K NIAH **100% PASS** | 100% NIAH PASS, `0` Xid/AER |
+| `v3.0.0` Cut 2 (`bb3069b`, `2e8ca8a`) | **TP2 + PipeSpec Mode A (G=2) + DFlash2 (`--batch-df2`)**: free `dhead_` (`178 MiB`) before Q4_0 alloc (`324 → 178 MiB` peak), accurate GPU0 DFlash2 VRAM budgeting, dual-GPU `STRATA_BATCH_GRAPH_LIMIT=24`, preserve `o.spec` in `batch_max_t()` | `B=4` with DFlash2 G=2: **`152.6 agg tok/s` (`+26.6%` vs G=1 `120.5`)** while keeping **`97.7 tok/s` warm solo** (`1.84×` vs plain); `64/64` exact Batch⇄Solo round-trip parity | 100% Exact Parity, `0` OOM |
+
+---
+
+### 7.2 Additional Rejected / Conditional Experiments Ledger (`v1.9.0 → v3.0.0` — DO NOT REPEAT!)
+
+| Dead End # | Experiment | Measured Result | Physical Root Cause |
+| :---: | :--- | :--- | :--- |
+| **#10** | **`PipeSpec Mode B`** (single-stream `B=1` cross-window optimistic speculative pipeline, `qwen38-roofline-lab`) | Real calibrated online chained draft: **`0.9538×` (T=1) / `0.9430×` (T=2) / `0.9918×` (Samp)** — net regression across all trajectories | Full-window exact match is only `42.6–51.8%` and chained draft without L47 hidden state drops retention to `52–59%` (below `~70%` break-even); wasted compute (`16–21%`) + rollback outweigh overlap. **DROP** unless drafter retention reaches `>= 80%`. |
+| **#11** | **`PhaseSwap Intra-T1 Early→Late`** static sub-phase split (`qwen38-roofline-lab`) | OOS hit rate **`-1.273 pp` worse** (`82.190%` vs `83.463%` unified T1), `+17.0 GB` extra cold DDR4 | Within T1, early-vs-late drift is prompt-specific noise, not structural; overfits calibration set. **DROP.** |
+| **#12** | **`AmpereMega` with `FP32×Q8_0` inner loop** (`qwen38-roofline-lab` M2, 68-SM persistent GDN+P2P) | `T=1`: `4.20 ms` (`3.58×` vs discrete), **but `T=4..8`: `6.01–9.27 ms` SLOWER than `v2.3.0` total `gpu_non_cold` (`7.16 ms`)** | `FP32×Q8_0` scalar dequant hits 4× instruction wall at `T=4..12` (eff BW collapses `435 → 197 → 117 GB/s`). **CONDITIONAL**: only viable if inner loop is rewritten to `Q8_1 + dp4a` (`imma` at `T>=8`) to hit `~3.0–3.8 ms`. |
+| **#13** | **Cut 1 CPU AVX2 micro-tweaks** (`tile_rows=8`, `+128` prefetch, `q5k_dot_2r_nt2`, `nt`-desc sort) | T=1 `131.0 vs 131.6 tok/s` (`-0.5%`), T=2 `2.066 vs 2.048 ms/expert` (`-0.9%`) | Existing `kq_avx2.cpp` already saturates **`71.5–72.0 / 74.5 GB/s` (96.5% of TR 3960X quad-channel DDR4 ceiling)**. Zero remaining CPU microkernel headroom. **DROP.** |
+| **#14** | **Cut 1 Dual-GPU PCIe Cold-MoE** (`STRATA_TP2_PCIE_HIT_MIN=2`) | **Startup warmup deadlock** (100% GPU spin) + shares the exact same `83.94 GB/s` DDR4 memory controller | PCIe H2D and CPU AVX2 compete on the same quad-channel DDR4 controller (`58.7 + 25.3 = 83.9 GB/s` hard cap); cannot multiply memory bandwidth. **DROP.** |
+| **#15** | **Cut 3 `CUBLAS_COMPUTE_16F` + in-place FP16→FP32 widen** (`STRATA_PREFILL_FP16_ACC=1` in `gemm.cu`) | 32K `8.76 vs 8.63 s` (`0.985×`), 200K `57.25 vs 57.00 s` (`0.996×`), `gdn` regressed `475 → 591 ms` | In-place FP16→FP32 widen GDDR6X traffic outweighs TC savings on dense projections. **DROP & REVERTED.** |
+| **#16** | **Cut 3 `STRATA_PREFILL_RING=64` + `VMM_PIPE=96` & `STRATA_PROMPT_ATTN_IMMA=0`** | `RING=64`: net neutral `57.27 s` (`gemm -110 ms` offset by `combine +125 ms`); `IMMA=0`: `qsa attn` **+21% slower** (`464 → 561 ms`, 200K `57.81 s`) | Keep `STRATA_PREFILL_RING=32` and `STRATA_PROMPT_ATTN_IMMA=1`. |
+| **#17** | **Cut 4 `STRATA_SPLIT_MIN_T=8` & aggressive reserves `512/448`, `448/384`** | `SPLIT_MIN_T=8`: T2 `GPU-reach wait` regressed `5.66 → 7.11 ms` (`+1.45 ms`); `512/448`: `2 MiB` free (`new_caps=7` thrashing); `448/384`: **OOM** (`ERR mtp: round capture`) | Keep `STRATA_SPLIT_MIN_T=6` and prod reserves `704/640` (`252/224 MiB` free at startup, `0` evictions across full T1⇄T2 + 4.6K prefill). |
+| **#18** | **`STRATA_HC_BF16TC=1` / `STRATA_DENSE_I8_TC_SHAPE_GATE=1` / `STRATA_DF2_L45_OVERLAP=1` / `STRATA_NV_CHUNK=32K`** | First three regressed or destabilized and remain `=0` in prod; `32K` chunk requires `+10 GiB` RAM + borrows `2,632` expert slots when only `~10 GiB` RAM is free (high OOM/Swap risk) | Keep `=0` and `16384` chunk unless RAM footprint is shrunk first. |
+| **#19** | **`STRATA_SELECT_FAST_FP16=2` (FP16-acc `m16n8k16`) vs `=1` (FP32-acc)** | 200K `50.77 s` vs `50.72 s` (tied — zero gain over `=1`) | After `=1` cuts scoring to `~260 ms`, remaining `1,250 ms` of `qsa select` is global-memory `qsa_block_topk` scan; ship `=1` (FP32-acc) for zero overflow risk. |
+
+---
+
+### 7.3 Current True Remaining Bottlenecks (`v3.0.0`, Ground Truth as of `2026-12-08`)
+
+1. **200K Prefill (`50.72 s`, chunk-7 `7,705 ms`)**:
+   - `gemm gate/up + combine`: **`2,448 ms` (`31.8%`)** — consumer GA102 `imma` is hardware-capped at `100.3 TOPS` total (2× `~50 TOPS`); `StreamPrefill` QD=2 in lab projected `34.8–40.8 s` total when paired with faster non-MoE.
+   - `hc read + hc write`: **`1,532 ms` (`19.9%`, ~10 s of 200K!)** — 4–5 unfused HBM-bound passes over `[16384, 4×D]`. **UNATTEMPTED.**
+   - `qsa select`: **`1,512 ms` (`19.6%`, ~10 s of 200K!)** — `~260 ms` score + **`~1,250 ms` (83%) global-memory `qsa_block_topk`**. On-chip fused Score+TopK (zero score materialization) is **UNATTEMPTED** (`-5 to -7 s`).
+   - `gdn`: **`1,182 ms` (`15.3%`)** (`proj 410 + conv 60 + rec 261 + out 451`) + `qsa proj/attn`: `752 ms` (`9.8%`) + `host staging`: `579 ms` (`7.5%`).
+2. **Decode (`156 tok/s` T=1, `137 tok/s` T=2; `23.8 ms/window` @ 200K)**:
+   - **CPU cold experts (`12.1 ms/win`, 51%)**: DDR4 is **96.5% saturated (`72.0 / 74.5 GB/s`)**; `8-CCX` non-unified L3 killed `L3_PREWARM` (#5); PCIe cold-MoE shares the same `83.9 GB/s` DDR4 controller (#14).
+   - **GPU exposed non-cold (`11.7 ms/win`, 49% = `7.2 ms` dense/hot + `3.7 ms` QSA + `0.9 ms` DFlash2)**: `AmpereMega` upgraded to `Q8_1+dp4a` (#12 conditional) can trim `~1.5–3.5 ms/win`.
+   - **True Paradigm Ceiling for Single-Stream `250+ tok/s`**: Only two physical levers remain untouched — (a) **much higher-IQ drafter** (lifting accepted tokens/window from `3.6` to `7–10+` using idle GPU Tensor Cores, NOT 25K fine-tuning of DFlash2 which failed in #7), or (b) **asymmetric cold-expert weight compression** (keeping dense + attn + 9,800 hot experts at `UD-Q4_K_XL`, compressing only the 14,700 long-tail cold experts with strict PPL/NIAH guardrails), or (c) **hardware memory bandwidth upgrade** (8-channel DDR4/DDR5 or more VRAM).
+
+---
+
+## 8. Mandatory Session Protocol (NEVER SKIP!)
+1. **Before proposing or implementing ANY optimization**, read Sections 4 and 7.2 of this playbook (`OPTIMIZATION_PLAYBOOK_2x3080_20G.md`) to ensure ZERO repetition of Dead Ends #1–#19.
+2. **After EVERY experiment (pass OR fail)**, append the exact measured numbers, commit/branch, and physical root cause to Section 7.1 (Verified Wins) or Section 7.2 (Rejected Ledger), commit, and push to `origin/main`.
+3. **Always verify** on `192.168.10.91` outside weekday `08:00–18:00 BJT`: `check_cuda_spills.py`, deterministic parity, 32K/200K NIAH, multi-turn unseen A/B, and `0` new Xid/AER/OOM.
