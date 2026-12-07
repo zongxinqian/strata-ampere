@@ -15993,12 +15993,18 @@ int main(int argc, char** argv) {
             bool init(int d1) {
                 dev1 = d1;
                 for (int i = 0; i < 2; ++i) {
-                    if (cudaEventCreateWithFlags(&ev0[i], cudaEventDisableTiming) != cudaSuccess) return false;
+                    if (cudaEventCreateWithFlags(&ev0[i], cudaEventDisableTiming) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        return false;
+                    }
                 }
                 if (dev1 >= 0) {
                     const strata::core::OnDevice on1(dev1);
                     for (int i = 0; i < 2; ++i) {
-                        if (cudaEventCreateWithFlags(&ev1[i], cudaEventDisableTiming) != cudaSuccess) return false;
+                        if (cudaEventCreateWithFlags(&ev1[i], cudaEventDisableTiming) != cudaSuccess) {
+                            (void) cudaGetLastError();
+                            return false;
+                        }
                     }
                 }
                 return true;
@@ -16013,9 +16019,11 @@ int main(int argc, char** argv) {
         } ps_events;
         if (ps_cfg.enabled) {
             const bool can_ps = (tp1 != nullptr && srcp == &arena_src && !xcache.sealed() && !tp1->cache.sealed() &&
-                                 o.batch <= 0 && !all_experts_resident && !host_res.empty() && !tp1->host_res.empty());
+                                 !peer.valid() && !remote_opt && drive.d.remote_count == 0 && !kvg.on &&
+                                 !xcache.segmented() && o.batch <= 0 && !all_experts_resident &&
+                                 !host_res.empty() && !tp1->host_res.empty());
             if (!can_ps) {
-                std::fprintf(stderr, "strata serve: STRATA_PHASE_SWAP=1 skipped (requires STRATA_TP2=1, arena mode, unsealed caches, non-batch)\n");
+                std::fprintf(stderr, "strata serve: STRATA_PHASE_SWAP=1 skipped (requires STRATA_TP2=1, arena mode, unsealed non-elastic caches, no peer/helper/kv-grow/batch)\n");
             } else if (!ps_events.init(tp1->dev)) {
                 std::fprintf(stderr, "strata serve: STRATA_PHASE_SWAP=1 disabled (failed to create CUDA events)\n");
             } else {
@@ -17313,12 +17321,12 @@ int main(int argc, char** argv) {
             std::unique_lock<std::mutex> lk(in_mu);
             in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
             if (in_lines.empty()) {
-                in_shared->has_line.store(false, std::memory_order_release);
+                if (!in_eof) in_shared->has_line.store(false, std::memory_order_release);
                 return false;
             }
             out = std::move(in_lines.front());
             in_lines.pop_front();
-            if (in_lines.empty()) in_shared->has_line.store(false, std::memory_order_release);
+            if (in_lines.empty() && !in_eof) in_shared->has_line.store(false, std::memory_order_release);
             return true;
         };
         auto save_phase_profiles = [&](const char* why) {
@@ -17352,6 +17360,22 @@ int main(int argc, char** argv) {
                 ps_cfg.min_layer_slots, ps_cfg.min_diff, ps_cfg.max_swaps);
             if (plan.total_diff == 0) return st;
 
+            // Quiesce non-blocking verify streams (where apply_pending(true) may have queued async res_patch / H2D)
+            // before overwriting VRAM slots or uploading all 5 residency tables via legacy stream in res_upload_ex(false).
+            if (cudaStreamSynchronize(ver.stream()) != cudaSuccess) {
+                st.failed = true;
+                st.table_sync_failed = true;
+                return st;
+            }
+            {
+                const strata::core::OnDevice on1(tp1->dev);
+                if (cudaStreamSynchronize(tp1->ver.stream()) != cudaSuccess) {
+                    st.failed = true;
+                    st.table_sync_failed = true;
+                    return st;
+                }
+            }
+
             std::vector<strata::core::PhaseSwapOp> comm0, comm1;
             comm0.reserve(plan.gpu0_ops.size());
             comm1.reserve(plan.gpu1_ops.size());
@@ -17367,19 +17391,35 @@ int main(int argc, char** argv) {
                         for (size_t i = 0; i < cnt; ++i) {
                             const uint8_t* b = srcp->blob_stable(ops[i].in_layer, ops[i].in_expert);
                             if (b == nullptr ||
-                                adapt_copy_h2d(xcache.device_slot(ops[i].slot), b, ops[i].blob_bytes, adapt_stream) != cudaSuccess)
+                                adapt_copy_h2d(xcache.device_slot(ops[i].slot), b, ops[i].blob_bytes, adapt_stream) != cudaSuccess) {
+                                (void) cudaStreamSynchronize(adapt_stream);
+                                (void) cudaGetLastError();
                                 return false;
+                            }
                         }
-                        return cudaEventRecord(ps_events.ev0[ev_slot], adapt_stream) == cudaSuccess;
+                        if (cudaEventRecord(ps_events.ev0[ev_slot], adapt_stream) != cudaSuccess) {
+                            (void) cudaStreamSynchronize(adapt_stream);
+                            (void) cudaGetLastError();
+                            return false;
+                        }
+                        return true;
                     } else {
                         const strata::core::OnDevice on1(tp1->dev);
                         for (size_t i = 0; i < cnt; ++i) {
                             const uint8_t* b = srcp->blob_stable(ops[i].in_layer, ops[i].in_expert);
                             if (b == nullptr ||
-                                adapt_copy_h2d(tp1->cache.device_slot(ops[i].slot), b, ops[i].blob_bytes, tp1->adapt_stream) != cudaSuccess)
+                                adapt_copy_h2d(tp1->cache.device_slot(ops[i].slot), b, ops[i].blob_bytes, tp1->adapt_stream) != cudaSuccess) {
+                                (void) cudaStreamSynchronize(tp1->adapt_stream);
+                                (void) cudaGetLastError();
                                 return false;
+                            }
                         }
-                        return cudaEventRecord(ps_events.ev1[ev_slot], tp1->adapt_stream) == cudaSuccess;
+                        if (cudaEventRecord(ps_events.ev1[ev_slot], tp1->adapt_stream) != cudaSuccess) {
+                            (void) cudaStreamSynchronize(tp1->adapt_stream);
+                            (void) cudaGetLastError();
+                            return false;
+                        }
+                        return true;
                     }
                 },
                 [&](int gpu, int ev_slot) -> bool {
@@ -17394,8 +17434,9 @@ int main(int argc, char** argv) {
                 if (up_err != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: PhaseSwap res_upload_ex failed: %s\n", cudaGetErrorString(up_err));
                     st.failed = true;
+                    st.table_sync_failed = true;
                 }
-                if (st.committed_total() > 0) {
+                if (st.committed_total() > 0 && !st.table_sync_failed) {
                     strata::core::reseed_usage_after_phase_swap(
                         g.n_layers, g.n_expert, comm0, comm1, target_ranked.size(),
                         drive.d.usage, drive.d.usage_floor);
@@ -18213,12 +18254,12 @@ int main(int argc, char** argv) {
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
             if (in_lines.empty()) {
-                in_shared->has_line.store(false, std::memory_order_release);
+                if (!in_eof) in_shared->has_line.store(false, std::memory_order_release);
                 return false;
             }
             out = std::move(in_lines.front());
             in_lines.pop_front();
-            if (in_lines.empty()) in_shared->has_line.store(false, std::memory_order_release);
+            if (in_lines.empty() && !in_eof) in_shared->has_line.store(false, std::memory_order_release);
             return true;
         };
         // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
@@ -22350,6 +22391,10 @@ int main(int argc, char** argv) {
                     if (ajob) (void) adapt_tick(true);
                     apply_pending(true);
                     const auto ps_st = run_phase_swap(target_phase, /*preempt_on_line=*/false, "turn-switch");
+                    if (ps_st.table_sync_failed) {
+                        std::printf("ERR PhaseSwap residency table upload failed\n");
+                        return 1;
+                    }
                     if (ps_st.committed_total() > 0) phase_swapped_this_turn = true;
                     if (!ps_st.aborted && !ps_st.failed) active_phase = target_phase;
                     else if (ps_st.committed_total() > 0 || ps_st.failed) active_phase = strata::core::PhaseId::Unknown;
@@ -24845,6 +24890,10 @@ int main(int argc, char** argv) {
                 if (ajob) (void) adapt_tick(true);
                 apply_pending(true);
                 const auto ps_st = run_phase_swap(strata::core::PhaseId::T2, /*preempt_on_line=*/true, "idle-prewarm");
+                if (ps_st.table_sync_failed) {
+                    std::printf("ERR PhaseSwap residency table upload failed\n");
+                    return 1;
+                }
                 if (!ps_st.aborted && !ps_st.failed) active_phase = strata::core::PhaseId::T2;
                 else if (ps_st.committed_total() > 0 || ps_st.failed) active_phase = strata::core::PhaseId::Unknown;
             }

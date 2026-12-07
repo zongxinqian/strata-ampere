@@ -53,7 +53,10 @@ inline PhaseSwapConfig phase_swap_config_from_env(const std::string& expert_prof
     PhaseSwapConfig cfg;
     auto env_int = [](const char* name, int def) {
         const char* v = std::getenv(name);
-        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : def;
+        if (v == nullptr || v[0] == '\0') return def;
+        char* end = nullptr;
+        const long x = std::strtol(v, &end, 10);
+        return (end != v && *end == '\0') ? (int) x : def;
     };
     auto env_double = [](const char* name, double def) {
         const char* v = std::getenv(name);
@@ -303,6 +306,7 @@ struct PhaseSwapStats {
     size_t bytes_copied = 0;
     bool aborted = false;
     bool failed = false;
+    bool table_sync_failed = false;
     double wall_ms = 0.0;
     double abort_ms = 0.0;
 

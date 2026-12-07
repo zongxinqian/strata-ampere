@@ -241,6 +241,44 @@ void test_qd2_copy_failure_fails_closed() {
     std::printf("[PASS] test_qd2_copy_failure_fails_closed\n");
 }
 
+void test_qd2_sync_failure_asymmetric_and_limits() {
+    // 1. Asymmetric ops (gpu0 has 12 ops, gpu1 has 0 ops) + sync_gpu failure on chunk 1 -> fail-closed!
+    const int64_t L = 2, E = 32;
+    const size_t N = (size_t) (L * E);
+    const std::vector<size_t> blob_bytes(L, 3072000u);
+    std::vector<int32_t> res0(N, kPhaseNotResident), res1(N, kPhaseNotResident);
+    for (int32_t e = 0; e < 12; ++e) res0[(size_t) e] = e;
+    std::vector<std::pair<int32_t, int32_t>> target;
+    for (int32_t e = 12; e < 24; ++e) target.push_back({0, e});
+
+    // Empty target -> empty plan
+    assert(plan_phase_swap(L, E, res0, res1, {}, blob_bytes, 0, 1, 0).total_diff == 0);
+    // min_diff > actual diff (12 < 20) -> skipped cleanly
+    assert(plan_phase_swap(L, E, res0, res1, target, blob_bytes, 0, /*min_diff=*/20, 0).total_diff == 0);
+    // max_swaps truncation (12 -> 5)
+    const PhaseSwapPlan trunc = plan_phase_swap(L, E, res0, res1, target, blob_bytes, 0, 1, /*max_swaps=*/5);
+    assert(trunc.total_diff == 5 && trunc.gpu0_ops.size() == 5 && trunc.gpu1_ops.empty());
+
+    const PhaseSwapPlan plan = plan_phase_swap(L, E, res0, res1, target, blob_bytes, 0, 1, 0);
+    assert(plan.gpu0_ops.size() == 12 && plan.gpu1_ops.empty());
+    int sync_calls = 0;
+    const PhaseSwapStats st = execute_phase_swap_qd2(
+        plan, /*chunk_per_gpu=*/8, E, res0, res1,
+        [] { return false; },
+        [](int, int, const PhaseSwapOp*, size_t) { return true; },
+        [&](int gpu, int) -> bool {
+            assert(gpu == 0);
+            return (++sync_calls == 1);   // chunk 0 succeeds (8 ops), chunk 1 fails sync (4 ops)
+        });
+    assert(st.failed && st.committed_gpu0 == 8 && st.committed_gpu1 == 0);
+    for (size_t i = 8; i < 12; ++i) {
+        const auto& op = plan.gpu0_ops[i];
+        assert(res0[(size_t) (op.out_layer * E + op.out_expert)] == kPhaseNotResident);
+        assert(res0[(size_t) (op.in_layer * E + op.in_expert)] == kPhaseNotResident);
+    }
+    std::printf("[PASS] test_qd2_sync_failure_asymmetric_and_limits\n");
+}
+
 void test_profile_store_prior_retention_and_reseed_handoff() {
     const int64_t L = 4, E = 32;
     std::vector<std::pair<int32_t, int32_t>> raw_base;
@@ -298,6 +336,7 @@ int main() {
     test_three_tier_size_classes_floor_and_cross_gpu_zero_copy();
     test_qd2_preemption_and_zero_torn_slots();
     test_qd2_copy_failure_fails_closed();
+    test_qd2_sync_failure_asymmetric_and_limits();
     test_profile_store_prior_retention_and_reseed_handoff();
     std::printf("ALL phase_swap_test PASSED\n");
     return 0;
