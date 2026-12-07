@@ -8576,7 +8576,7 @@ int main(int argc, char** argv) {
         // (--batch-mtp and STRATA_PIPED_MTP draft with the draft layer's kernels, built for the narrow window: their windows
         // stay at most kVerifyNarrowT rows; only the plain batch windows are wide)
         if (batch_mtp && !piped_mtp)
-            return (int) (batch_df2_wanted && stages.empty() ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
+            return std::max(o.spec, (int) (batch_df2_wanted && stages.empty() ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT));
         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
             ? std::min<int>(strata::kernels::kVerifyNarrowT, (o.batch / o.batch_groups) * (1 + pm_drafts)) : 0;
@@ -14159,8 +14159,8 @@ int main(int argc, char** argv) {
         ver.set_no_pcie(!o.pcie_frac_auto && o.pcie_frac == 0.0 && !pcie_balance());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         const size_t batch_graph_lim = [&]() -> size_t {
-            if (const char* v = std::getenv("STRATA_BATCH_GRAPH_LIMIT"); v != nullptr && std::atoi(v) > 0)
-                return (size_t) std::atoi(v);
+            if (const char* v = std::getenv("STRATA_BATCH_GRAPH_LIMIT"); v != nullptr && v[0] != '\0')
+                return (size_t) std::max(0, std::atoi(v));
             return (tp1 != nullptr && batch_mtp) ? (size_t) 24 : (size_t) 64;
         }();
         if (batch_mtp) ver.set_batch_graph_limit(batch_graph_lim);   // --batch-mtp / --batch-df2: bound batch graph LRU cache on GPU0
