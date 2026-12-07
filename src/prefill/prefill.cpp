@@ -80,6 +80,9 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm120_series.hpp"
+#if defined(STRATA_HAVE_STREAM_PREFILL)
+#include "strata/prefill/stream_prefill_sm86.hpp"
+#endif
 
 namespace strata::kernels {   // the P100 class rule's entry point (iq_kernels.cu; Metal: stubs_i8.cpp); declared here so that no kernel object's header changes
 bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default gives way to the FP16 path from stream_all_min() tokens up (Tesla P100, build without MMQ)
@@ -862,7 +865,37 @@ inline int ring_budget_slots() {
     const int cap = ring_cap();
     return (int) (n <= 0 ? 0 : (n > cap ? cap : n));
 }
+inline int64_t stream_prefill_min_t() {
+#if defined(STRATA_HAVE_STREAM_PREFILL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    static const int64_t v = strata::prefill::sp::stream_prefill_config_from_env().min_tokens;
+    return v;
+#else
+    return 0;
+#endif
+}
+inline bool stream_prefill_on() {
+#if defined(STRATA_HAVE_STREAM_PREFILL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    static const strata::prefill::sp::StreamPrefillConfig cfg =
+        strata::prefill::sp::stream_prefill_config_from_env();
+    if (!cfg.enabled || core::peer_portable() || g_pinned_share < 0.9) return false;
+#if STRATA_EXPERT_NIBBLE_BUILT
+    if (core::nibble::any_on()) return false;
+#endif
+    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native || lay.fmt.empty()) return false;
+    for (const auto& f : lay.fmt) {
+        const auto spec = strata::prefill::sp::inspect_layer_spec(
+            f.gu_type, f.d_type, f.up_off, f.down_off, f.bytes, f.tail_off,
+            f.had_gu, f.had_d, false, (int) f.n_embd, (int) f.n_ff);
+        if (!spec.supported) return false;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
 inline int ring_slots(size_t T) {
+    if (stream_prefill_on()) return STAGE;   // B3 StreamPrefill uses QD=2 (stage_dev[0..1]), reclaiming ~1.3 GiB/GPU ring!
     const char* v = std::getenv("STRATA_PREFILL_RING");
 #if defined(STRATA_USE_HIP)
     // S6: with the matrix-core attention (the gfx12 default since 148-amd; STRATA_HIP_WMMA=1 or auto elsewhere / forced, on a card that
@@ -1630,6 +1663,12 @@ struct Prefill::Impl {
     std::vector<SubRange> sub;
     int64_t group_cap = 0;
     std::unique_ptr<mmq::Context> mmq_ctx;
+#if defined(STRATA_HAVE_STREAM_PREFILL)
+    uint8_t* sp_base = nullptr;
+    size_t sp_bytes = 0;
+    bool sp_layout = false;
+    std::unique_ptr<strata::prefill::sp::StreamPrefillRankRunner> sp_runner;
+#endif
     std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
     // set_cpu_pool: a small chunk's CPU experts. The layer's MoE input (T x N, from `mixed`), the rows the pool writes
     // (Dm's tail, in Dm's row order), ones for row_sd (the CPU's rows carry s_down already), all pinned; and the
@@ -2377,8 +2416,39 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
             mmq::q8_bytes((int64_t) (ts * K), kFF)};
 }
-uint64_t moe_set_bytes(size_t T, int64_t n_expert, size_t sh_ff, bool fused, int64_t tail = -1) {
+uint64_t moe_set_bytes(size_t T, int64_t n_expert, size_t sh_ff, bool fused, int64_t tail = -1, bool sp_layout = false) {
     const MmqPlan& mp = mmq_plan();
+    if (sp_layout) {
+#if defined(STRATA_HAVE_STREAM_PREFILL)
+        const size_t T_tail = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(0, stream_prefill_min_t() - 1));
+        const MoeBufs mb = moe_bufs(T_tail, n_expert, false, -1);
+        Alloc a; a.count_only = true; bool ok = true;
+        // Common prefix always live during router + shared expert
+        a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok);
+        a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
+        a.take<float>(T * sh_ff, ok); a.take<float>(T * sh_ff, ok); a.take<uint16_t>(T * sh_ff, ok);
+        a.take<float>(T * N, ok); a.take<float>(T, ok);
+        const uint64_t prefix_used = a.used;
+        // Branch A: small tail chunk (< stream_prefill_min_t)
+        Alloc tail_a; tail_a.count_only = true; tail_a.used = prefix_used;
+        if (fp16_bufs(mp)) tail_a.take<uint16_t>(T_tail * K * N, ok);
+        tail_a.take<float>(mb.gu, ok);
+        if (fp16_bufs(mp)) tail_a.take<uint16_t>(T_tail * K * kFF, ok);
+        tail_a.take<float>(T_tail * K * N, ok);
+        if (mp.any) {
+            tail_a.take<uint8_t>(mb.xq, ok);
+            tail_a.take<float>(mb.h, ok);
+            tail_a.take<uint8_t>(mb.hq, ok);
+            tail_a.take<float>(T_tail * K, ok); tail_a.take<float>(T_tail * K, ok); tail_a.take<float>(MMQ_GROUP * 4, ok);
+            tail_a.take<float>(T_tail * K, ok);
+            if (strata::kernels::cpu::hadamard_spec().any()) tail_a.take<float>(T_tail * N, ok);
+        }
+        // Branch B: B3 StreamPrefill workspace (disjoint from common prefix, overlaps Branch A)
+        Alloc sp_a; sp_a.count_only = true; sp_a.used = prefix_used;
+        sp_a.take<uint8_t>(strata::prefill::sp::compute_region_layout(T, (int) n_expert).total_bytes, ok);
+        return std::max(tail_a.used, sp_a.used);
+#endif
+    }
     const MoeBufs mb = moe_bufs(T, n_expert, fused, tail);
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
@@ -2827,6 +2897,12 @@ bool Prefill::carve(size_t T, void* alloc) {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
         m.fused_bufs = fz;
+        const bool sp_lay = stream_prefill_on() && m.src != nullptr && (int64_t) T >= stream_prefill_min_t();
+#if defined(STRATA_HAVE_STREAM_PREFILL)
+        m.sp_layout = sp_lay;
+        m.sp_base = nullptr;
+        m.sp_bytes = 0;
+#endif
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, m.tail_req);
         const size_t c_ch = (size_t) g.ssm_conv_channels, zv = (size_t) g.ssm_value_dim, hv = (size_t) g.ssm_v_heads;
         const size_t kvw = (size_t) g.n_head_kv * (size_t) g.head_dim,
@@ -2834,7 +2910,7 @@ bool Prefill::carve(size_t T, void* alloc) {
                      qfull = 2 * qw,
                      sh_ff = (size_t) g.n_ff_shexp;
         const uint64_t region = std::max({gdn_set_bytes(T, g), qsa_set_bytes(T, g, m.cap, m.max_blocks, m.sel_batch,
-                                                                           m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, sh_ff, fz, m.tail_req),
+                                                                           m.attn_batch, s), moe_set_bytes(T, m.g->n_expert, sh_ff, fz, m.tail_req, sp_lay),
                                            hcr ? hc_set_bytes(T, m.f16_io) : (uint64_t) 0});
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         // No region: the sub-allocators below would each cudaMalloc their share (hundreds of MiB) on a card that has just
@@ -2860,23 +2936,53 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
         m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
         const MmqPlan& mp = mmq_plan();
-        const size_t Tf = (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fz, stream_all_min());   // (the tail below the floor in a fused layout: fp16_rows_rule.hpp)
-        m.Xs = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * N, ok) : nullptr;
-        m.GU = c.take<float>(mb.gu, ok);
-        m.Hh = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * kFF, ok) : nullptr;
-        m.Dm = c.take<float>(T * K * N, ok);
-        m.sgate = c.take<float>(T * sh_ff, ok); m.sup = c.take<float>(T * sh_ff, ok); m.sh_h = c.take<uint16_t>(T * sh_ff, ok);
-        m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
-        if (mp.any) {
-            m.Xq = c.take<uint8_t>(mb.xq, ok);
-            m.H = c.take<float>(mb.h, ok);
-            m.H_bytes = mb.h * sizeof(float);
-            m.Hq = c.take<uint8_t>(mb.hq, ok);
-            m.Xscale = c.take<float>(T * K, ok); m.Hscale = c.take<float>(T * K, ok);
-            m.grp_tail = c.take<float>(MMQ_GROUP * 4, ok);
-            m.row_sd = c.take<float>(T * K, ok);
-            // APR: the rotated expert input (only for Hadamard-folded packs)
-            m.Xr = strata::kernels::cpu::hadamard_spec().any() ? c.take<float>(T * N, ok) : nullptr;
+        if (sp_lay) {
+#if defined(STRATA_HAVE_STREAM_PREFILL)
+            m.sgate = c.take<float>(T * sh_ff, ok); m.sup = c.take<float>(T * sh_ff, ok); m.sh_h = c.take<uint16_t>(T * sh_ff, ok);
+            m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
+            const uint64_t prefix_used = c.used;
+            // Branch A: small tail chunks (< stream_prefill_min_t)
+            const size_t T_tail = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(0, stream_prefill_min_t() - 1));
+            const MoeBufs mb_t = moe_bufs(T_tail, m.g->n_expert, false, -1);
+            Alloc tail_c; tail_c.base = base; tail_c.cap = region; tail_c.used = prefix_used; tail_c.owned = &m.owned;
+            m.Xs = fp16_bufs(mp) ? tail_c.take<uint16_t>(T_tail * K * N, ok) : nullptr;
+            m.GU = tail_c.take<float>(mb_t.gu, ok);
+            m.Hh = fp16_bufs(mp) ? tail_c.take<uint16_t>(T_tail * K * kFF, ok) : nullptr;
+            m.Dm = tail_c.take<float>(T_tail * K * N, ok);
+            if (mp.any) {
+                m.Xq = tail_c.take<uint8_t>(mb_t.xq, ok);
+                m.H = tail_c.take<float>(mb_t.h, ok);
+                m.H_bytes = mb_t.h * sizeof(float);
+                m.Hq = tail_c.take<uint8_t>(mb_t.hq, ok);
+                m.Xscale = tail_c.take<float>(T_tail * K, ok); m.Hscale = tail_c.take<float>(T_tail * K, ok);
+                m.grp_tail = tail_c.take<float>(MMQ_GROUP * 4, ok);
+                m.row_sd = tail_c.take<float>(T_tail * K, ok);
+                m.Xr = strata::kernels::cpu::hadamard_spec().any() ? tail_c.take<float>(T_tail * N, ok) : nullptr;
+            }
+            // Branch B: B3 StreamPrefill workspace (disjoint from common prefix, overlaps Branch A)
+            Alloc sp_c; sp_c.base = base; sp_c.cap = region; sp_c.used = prefix_used; sp_c.owned = &m.owned;
+            m.sp_bytes = strata::prefill::sp::compute_region_layout(T, (int) m.g->n_expert).total_bytes;
+            m.sp_base = sp_c.take<uint8_t>(m.sp_bytes, ok);
+#endif
+        } else {
+            const size_t Tf = (size_t) strata::prefill::fp16_buf_tokens((int64_t) T, fz, stream_all_min());   // (the tail below the floor in a fused layout: fp16_rows_rule.hpp)
+            m.Xs = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * N, ok) : nullptr;
+            m.GU = c.take<float>(mb.gu, ok);
+            m.Hh = fp16_bufs(mp) ? c.take<uint16_t>(Tf * K * kFF, ok) : nullptr;
+            m.Dm = c.take<float>(T * K * N, ok);
+            m.sgate = c.take<float>(T * sh_ff, ok); m.sup = c.take<float>(T * sh_ff, ok); m.sh_h = c.take<uint16_t>(T * sh_ff, ok);
+            m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
+            if (mp.any) {
+                m.Xq = c.take<uint8_t>(mb.xq, ok);
+                m.H = c.take<float>(mb.h, ok);
+                m.H_bytes = mb.h * sizeof(float);
+                m.Hq = c.take<uint8_t>(mb.hq, ok);
+                m.Xscale = c.take<float>(T * K, ok); m.Hscale = c.take<float>(T * K, ok);
+                m.grp_tail = c.take<float>(MMQ_GROUP * 4, ok);
+                m.row_sd = c.take<float>(T * K, ok);
+                // APR: the rotated expert input (only for Hadamard-folded packs)
+                m.Xr = strata::kernels::cpu::hadamard_spec().any() ? c.take<float>(T * N, ok) : nullptr;
+            }
         }
         if (hcr) {   // STRATA_PF_HC_REGION: the hyper-connection read's set, from the region's start like the others
             Alloc h;
@@ -3732,8 +3838,9 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
+    const bool sp_lay = stream_prefill_on() && src && (int64_t) T >= stream_prefill_min_t();
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g), qsa_set_bytes(T, g, cap, max_blocks, 256, 32, s),
-                                       moe_set_bytes(T, g.n_expert, (size_t) g.n_ff_shexp, fused_layout(T, src), tail),
+                                       moe_set_bytes(T, g.n_expert, (size_t) g.n_ff_shexp, fused_layout(T, src), tail, sp_lay),
                                        hcr ? hc_set_bytes(T, f16_io) : (uint64_t) 0}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(kFF2 * kEmbd, ok); o.take<uint16_t>(kEmbd * kFF, ok); }
     if (mmq_plan().any) {
@@ -4704,14 +4811,49 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const strata::kernels::cpu::ExpertLayout& lay0 = strata::kernels::cpu::expert_layout();
-        const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+        bool sp_chunk = false;
+#if defined(STRATA_HAVE_STREAM_PREFILL)
+        if (m.sp_layout && m.sp_base != nullptr && m.src != nullptr &&
+            T >= stream_prefill_min_t() && m.stage_dev[0] != nullptr && m.stage_dev[1] != nullptr &&
+            !(m.pp && m.pp->peer)) {
+            bool all_direct = true;
+            for (int64_t ll = 0; ll < g.n_layers && all_direct; ++ll) {
+                for (int32_t ee = 0; ee < (int32_t) g.n_expert; ++ee) {
+                    if (m.src->transient(ll, ee) || m.src->blob_stable(ll, ee) == nullptr) {
+                        all_direct = false;
+                        break;
+                    }
+                }
+            }
+            if (!all_direct) {
+                err = "prefill: STRATA_STREAM_PREFILL=1 requires non-transient ArenaExpertSource (set STRATA_STREAM_PREFILL=0 for file/resident-complement mode)";
+                return false;
+            }
+            if (!m.sp_runner) {
+                m.sp_runner = std::make_unique<strata::prefill::sp::StreamPrefillRankRunner>();
+                if (!m.sp_runner->init(m.device, (int) g.n_expert, err)) return false;
+            }
+            for (int s_idx = 0; s_idx < 2; ++s_idx) {
+                if (m.stage_live[s_idx]) {
+                    cudaStreamWaitEvent(m.copy, m.used[m.used_of[s_idx]], 0);
+                    m.stage_live[s_idx] = false;
+                }
+            }
+            m.sp_runner->reset_slot_state();
+            sp_chunk = true;
+        } else if (m.sp_layout && T >= stream_prefill_min_t()) {
+            err = "prefill: STRATA_STREAM_PREFILL=1 buffer layout active but prerequisites unmet for chunk";
+            return false;
+        }
+#endif
+        const bool stream_all = !sp_chunk && m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
         // the CPU share: this chunk takes the pool if no other stage of a layer split has it now (released at the end
         // of the chunk, after the last layer's CPU thread is joined)
         struct PoolHold {
             bool held = false;
             ~PoolHold() { if (held) g_cpu_pool_busy.store(false, std::memory_order_release); }
         } pool_hold;
-        if (m.tp_rank == 0 && cpu_pool_ != nullptr && cpu_share_on() && !stream_all && !pipe_chunked &&
+        if (m.tp_rank == 0 && cpu_pool_ != nullptr && cpu_share_on() && !stream_all && !sp_chunk && !pipe_chunked &&
             !g_share_blocked.load(std::memory_order_acquire)) {
             bool expect = false;
             pool_hold.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
@@ -5918,7 +6060,81 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if STRATA_EXPERT_NIBBLE_BUILT
                     if (fused_l && nib_l.on) core::nibble::fatal(l, "the prompt path's fused experts", "they read GGUF blocks");
 #endif
-                    if (fused_l) {
+                    if (sp_chunk) {
+#if defined(STRATA_HAVE_STREAM_PREFILL)
+                        if (static bool sp_said = false; !sp_said && m.tp_rank == 0) {
+                            sp_said = true;
+                            std::fprintf(stderr, "strata: prompt experts on B3 StreamPrefill QD=2 0-ULP sm_86 kernels (STRATA_STREAM_PREFILL=1, min_t=%lld, chunk=%lld)\n",
+                                         (long long) stream_prefill_min_t(), (long long) T);
+                        }
+                        if (sr_n > 0 && l >= 0 && l < g.n_layers) {
+                            if (cudaMemcpyAsync(stream_routes_buf.data() + (size_t) l * (size_t) sr_n,
+                                                m.ids + (T - sr_t) * K, (size_t) sr_n * sizeof(int32_t),
+                                                cudaMemcpyDeviceToHost, m.cs) == cudaSuccess) {
+                                stream_routes_seen[(size_t) l] = 1;
+                            } else {
+                                (void) cudaGetLastError();
+                            }
+                        }
+                        moe_shared_init(m.shared, m.sg, m.bo, T, m.cs);
+                        const auto& lf = lay.fmt[(size_t) l];
+                        const auto lspec = strata::prefill::sp::inspect_layer_spec(
+                            lf.gu_type, lf.d_type, lf.up_off, lf.down_off, lf.bytes, lf.tail_off,
+                            lf.had_gu, lf.had_d, false, (int) lf.n_embd, (int) lf.n_ff);
+                        const int32_t* r0_layer = (m.tp == nullptr || m.tp_rank == 0)
+                            ? (m.host_res ? m.host_res + (size_t) l * (size_t) m.g->n_expert : nullptr)
+                            : (m.tp_peer_res ? m.tp_peer_res + (size_t) l * (size_t) m.g->n_expert : nullptr);
+                        const int32_t* r1_layer = (m.tp == nullptr)
+                            ? nullptr
+                            : ((m.tp_rank == 1)
+                                ? (m.host_res ? m.host_res + (size_t) l * (size_t) m.g->n_expert : nullptr)
+                                : (m.tp_peer_res ? m.tp_peer_res + (size_t) l * (size_t) m.g->n_expert : nullptr));
+                        struct HotLookup {
+                            const int32_t* self_res;
+                            const core::ExpertCache* cache;
+                        } hot_ctx{m.host_res ? m.host_res + (size_t) l * (size_t) m.g->n_expert : nullptr, m.cache};
+                        struct ColdLookup {
+                            core::ExpertSource* src;
+                            int64_t layer;
+                        } cold_ctx{m.src, l};
+                        strata::prefill::sp::RunLayerArgs rla;
+                        rla.layer = (int) l;
+                        rla.rank = m.tp_rank;
+                        rla.dual_gpu = (m.tp != nullptr);
+                        rla.T = (int) T;
+                        rla.n_experts = (int) m.g->n_expert;
+                        rla.spec = lspec;
+                        rla.d_x_f32 = m.mixed;
+                        rla.d_topk_ids = m.ids;
+                        rla.d_topk_w = m.w;
+                        rla.d_out_f32 = m.bo;
+                        rla.region_base = m.sp_base;
+                        rla.region_bytes = m.sp_bytes;
+                        rla.scratch0 = m.stage_dev[0];
+                        rla.scratch1 = m.stage_dev[1];
+                        rla.res_gpu0 = r0_layer;
+                        rla.res_gpu1 = r1_layer;
+                        rla.hot_ptr_fn = [](void* ctx, int32_t eid) -> const uint8_t* {
+                            const auto* hl = static_cast<const HotLookup*>(ctx);
+                            if (!hl->self_res || !hl->cache) return nullptr;
+                            const int32_t sl = hl->self_res[eid];
+                            return sl >= 0 ? hl->cache->device_slot(sl) : nullptr;
+                        };
+                        rla.hot_ctx = &hot_ctx;
+                        rla.cold_host_ptr_fn = [](void* ctx, int32_t eid) -> const uint8_t* {
+                            const auto* cl = static_cast<const ColdLookup*>(ctx);
+                            return cl->src->blob_stable(cl->layer, eid);
+                        };
+                        rla.cold_ctx = &cold_ctx;
+                        rla.compute_stream = m.cs;
+                        rla.copy_stream = m.copy;
+                        rla.out_resident_cnt = &stats_.experts_resident;
+                        rla.out_streamed_cnt = &stats_.experts_streamed;
+                        const int64_t streamed_before = stats_.experts_streamed;
+                        if (!m.sp_runner->run_layer(rla, err)) return false;
+                        stats_.experts_dma += (stats_.experts_streamed - streamed_before);
+#endif
+                    } else if (fused_l) {
                         if (static bool said = false; !said) {
                             said = true;
                             std::fprintf(stderr, "strata: prompt experts on the fused int8 kernels (STRATA_PF_FUSED=1, "
@@ -7813,15 +8029,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!m.pp->p2p && !m.pp->sums)
                             copy_f32_wide(m.Dm + (size_t) m.pp->back_at * N, m.pp->host_rows, m.pp->back_rows * N, m.cs);
                     }
-                    if (peer_now && m.pp->sums && m.pp->f16)
-                        moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
-                    else if (peer_now && m.pp->sums)
-                        moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
-                    else if (dm16_used && rows_cpu == 0)
-                        moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
-                    else
-                        moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
-                                    use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr);   // (fz_staged_l: the fused kernels applied s_down already)
+                    if (!sp_chunk) {
+                        if (peer_now && m.pp->sums && m.pp->f16)
+                            moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
+                        else if (peer_now && m.pp->sums)
+                            moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
+                        else if (dm16_used && rows_cpu == 0)
+                            moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
+                        else
+                            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs,
+                                        use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off ? m.row_sd : nullptr);   // (fz_staged_l: the fused kernels applied s_down already)
+                    }
                     if (m.tp != nullptr) {
                         if (sp_active) {
                             peer_bo_bf16 = m.tp->p2p_reduce_scatter_bf16_oneshot(m.bo, T, sp_split_cand, N, tp_step, m.tp_rank, m.cs);
@@ -7953,6 +8171,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
         }
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
+#if defined(STRATA_HAVE_STREAM_PREFILL)
+        if (sp_chunk && m.sp_runner) {
+            (void) m.sp_runner->quiesce_copy_stream(m.cs, m.copy);
+            for (int s_idx = 0; s_idx < 2; ++s_idx) {
+                cudaEventRecord(m.used[s_idx], m.cs);
+                m.used_of[s_idx] = s_idx;
+                m.stage_live[s_idx] = true;
+            }
+        }
+#endif
         if (issuer.joinable()) {
             issuer.join();
             stats_.ms_experts_host += iss_ms;
