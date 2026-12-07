@@ -10525,9 +10525,16 @@ int main(int argc, char** argv) {
                     tp1->bslot_bufs.clear();
                     tp1->bslot_ss.clear();
                     bslot_ss.clear();
+                    slot_df2.clear();
+                    slot_mtp.clear();
+                    batch_df2 = false;
+                    batch_mtp = false;
+                    piped_mtp = false;
                     o.batch = 0;
                 } else {
                     for (auto& v : bslot_ss) if ((int) v.size() > fit1) v.resize((size_t) fit1);
+                    if (slot_df2.size() > (size_t) fit1) slot_df2.resize((size_t) fit1);
+                    if (slot_mtp.size() > (size_t) fit1) slot_mtp.resize((size_t) fit1);
                     o.batch = fit1;
                 }
             }
@@ -14140,7 +14147,7 @@ int main(int argc, char** argv) {
         if (tp1) {
             tp1->ver.set_tp(&tp1->comm, 1, false, nullptr);
             ver.set_tp(&tp1->comm, 0, true, &tp1->ver);
-            if (use_mtp) mtp.set_head_peer(tp1->dev, &tp1->comm);
+            if (use_mtp && !(batch_mtp && !batch_df2)) mtp.set_head_peer(tp1->dev, &tp1->comm);
         }
         const int tp2_miss_256 = (tp1 && tp1->d_res_peer != nullptr && tp1->d_host_blobs != nullptr &&
                                   tp1->host_blobs_mapped == g.n_layers * g.n_expert)
@@ -18687,6 +18694,7 @@ int main(int argc, char** argv) {
             drive.d.layers = 0;
             drive.d.experts = 0;
             drive.d.failed = false;
+            drive.d.tp2_dev_plan = ver.tp2_dev_plan_runtime();
             drive.d.reset_window_usage(g.n_layers, ss.k);
             apply_pending(false);
             // --adapt-async: the round in flight moves on a step when its job and copies are done (or a due round starts).
@@ -21278,6 +21286,7 @@ int main(int argc, char** argv) {
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
+                    drive.d.tp2_dev_plan = ver.tp2_dev_plan_runtime();
                     if (!ver.run(T, win.data(), q, win_pool_fn, win_pool_user, outw.data(), e) || drive.d.failed) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
@@ -26614,6 +26623,7 @@ int main(int argc, char** argv) {
             drive.d.layers = 0;
             drive.d.experts = 0;
             drive.d.failed = false;
+            drive.d.tp2_dev_plan = ver.tp2_dev_plan_runtime();
             drive.d.reset_window_usage(g.n_layers, ss.k);
             // #463: the previous adapt round's copies land first - with a non-blocking query, whether a swapped-in
             // expert ran on the GPU or the CPU (they round differently) depended on the copy's timing

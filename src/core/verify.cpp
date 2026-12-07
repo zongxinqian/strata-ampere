@@ -667,20 +667,42 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     // wait_flag_ge_or also returns on its flag.)  A host function raising flag B later only raises.
     for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_, h_ple_flag_, hflag_in_h_, h_head_flag_})   // + an overlapped split's hand-off wait
         if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
+    if (tp_peer_ != nullptr) {
+        tp_peer_->released_.store(true);
+        for (uint32_t* p : {tp_peer_->h_flag_, tp_peer_->h_flagA_, tp_peer_->h_flagB_,
+                            tp_peer_->h_ple_flag_, tp_peer_->hflag_in_h_, tp_peer_->h_head_flag_})
+            if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
+    bool ok = true;
     for (cudaStream_t s : {cs_, copy_}) {
         if (s == nullptr) continue;
         while (cudaStreamQuery(s) == cudaErrorNotReady) {
             if (ms_since(t0) > timeout_ms) {
                 trace_ev("RELEASE-NOT-DRAINED", -1, -1, (int64_t) ms_since(t0));
-                return false;
+                ok = false;
+                break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
+    if (tp_peer_ != nullptr) {
+        const OnDevice on_peer(tp_peer_->device_);
+        for (cudaStream_t s : {tp_peer_->cs_, tp_peer_->copy_}) {
+            if (s == nullptr) continue;
+            while (cudaStreamQuery(s) == cudaErrorNotReady) {
+                if (ms_since(t0) > timeout_ms) {
+                    ok = false;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+    }
+    if (!ok) return false;
     trace_ev("RELEASE-DRAINED", -1, -1, (int64_t) ms_since(t0));   // aux: ms the GPU took to finish once released
     return true;
 }
@@ -1510,7 +1532,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (hits.h_res == nullptr || hits.d_res == nullptr || hits.cache_base == nullptr)
         strata::dispatch::note("init: all-resident graph declined: no expert table on this device (no cache, or no residency map)");
     if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
-    if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
+    if (tp_ == nullptr && hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
         const char* v_ar = std::getenv("STRATA_VERIFY_ALL_RESIDENT");
         if (v_ar == nullptr || std::atoi(v_ar) != 0) {
             bool all_ok = true;
@@ -6618,11 +6640,15 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     }
     (void) cudaStreamQuery(cs_);
     if (tp1_launched_par) {
-        if (!wait_tp1_launch(err)) return false;
+        if (!wait_tp1_launch(err)) { (void) release_gpu_waits(5000); return false; }
     } else if (tp_peer_ != nullptr) {
         const OnDevice on_peer(tp_peer_->device_);
         const cudaError_t ple = cudaGraphLaunch(exec1, tp_peer_->cs_);
-        if (ple != cudaSuccess) { err = std::string("verify batch (tp1): launch: ") + cudaGetErrorString(ple); return false; }
+        if (ple != cudaSuccess) {
+            (void) release_gpu_waits(5000);
+            err = std::string("verify batch (tp1): launch: ") + cudaGetErrorString(ple);
+            return false;
+        }
         (void) cudaStreamQuery(tp_peer_->cs_);
     }
     volatile uint32_t* const seq = h_seq_;
