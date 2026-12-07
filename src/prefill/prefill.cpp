@@ -878,6 +878,12 @@ inline bool stream_prefill_on() {
     static const strata::prefill::sp::StreamPrefillConfig cfg =
         strata::prefill::sp::stream_prefill_config_from_env();
     if (!cfg.enabled || core::peer_portable() || g_pinned_share < 0.9) return false;
+    int dev = 0, cc_major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cc_major < 8) {
+        return false;
+    }
 #if STRATA_EXPERT_NIBBLE_BUILT
     if (core::nibble::any_on()) return false;
 #endif
@@ -3062,7 +3068,8 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
-    m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T, m.g->n_expert) : 0;
+    const size_t T_grp = m.sp_layout ? (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(0, stream_prefill_min_t() - 1)) : T;
+    m.group_cap = pf_group_scratch() && !m.fused_bufs ? group_cap_rows(T_grp, m.g->n_expert) : 0;
     if (m.group_cap > 0 || hcr) {   // activation evidence: once per layout (a chunk size), what the switches took
         std::fprintf(stderr, "strata prefill: chunk %zu tokens:%s%s\n", T,
                      m.group_cap > 0 ? (" STRATA_PF_GROUP_SCRATCH on (GU/H/Hq hold " + std::to_string(m.group_cap) + " rows, not " +
@@ -5185,8 +5192,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fprintf(stderr, "strata pf-step: chunk from token %lld, layer %lld: %s took %.0f ms (%s / %s)\n",
                              (long long) p0, (long long) layer, what, ms, cudaGetErrorString(a), cudaGetErrorString(b));
         };
-        // Async zero-sync tail route capture for stream_all chunks (unlocks STRATA_PREFILL_PREWARM on 4K-128K prompts).
-        const int64_t sr_t = (on_routes && stream_all && m.tp_rank == 0 && T > 0) ? std::min<int64_t>(T, 1024) : 0;
+        // Async zero-sync tail route capture for stream_all / sp_chunk chunks (unlocks STRATA_PREFILL_PREWARM on 4K-128K prompts).
+        const int64_t sr_t = (on_routes && (stream_all || sp_chunk) && m.tp_rank == 0 && T > 0) ? std::min<int64_t>(T, 1024) : 0;
         const int64_t sr_n = sr_t * K;
         std::vector<int32_t> stream_routes_buf(sr_n > 0 ? (size_t) g.n_layers * (size_t) sr_n : 0);
         std::vector<uint8_t> stream_routes_seen(sr_n > 0 ? (size_t) g.n_layers : 0, 0);
@@ -5980,7 +5987,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     };
                     // Only the router needs to finish before readback. Queue the shared expert afterwards
                     // so it can overlap CPU grouping and the routed-only path's initial expert uploads.
-                    const bool defer_shared = !stream_all && stream_ahead_enabled();
+                    const bool defer_shared = !stream_all && !sp_chunk && stream_ahead_enabled();
                     if (!defer_shared && !shared_expert()) return false;
                     // #136: STRATA_PF_FUSED=1 - the Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
                     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
@@ -8062,9 +8069,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // (fused: GU and H hold the grouping tables and int8 rows, not floats)
                         // (the CPU's rows, the last rows_cpu of GU and H, are never written by the GPU: not checked)
                         const int64_t gpu_rows = rows_owned - rows_cpu;
-                        const int64_t bgu = fused_l || fz_staged_l || m.group_cap > 0 ? 0 : bad(m.GU, gpu_rows * kFF2), bdm = bad(m.Dm, rows_owned * N),
+                        const int64_t bgu = sp_chunk || fused_l || fz_staged_l || m.group_cap > 0 ? 0 : bad(m.GU, gpu_rows * kFF2),
+                                      bdm = sp_chunk ? 0 : bad(m.Dm, rows_owned * N),
                                       bbo = bad(m.bo, T * N), bsh = bad(m.shared, T * N), bsg = bad(m.sg, T), bw = bad(m.w, T * K);
-                        const int64_t bh = m.H && !fused_l && !fz_staged_l && m.group_cap == 0 ? bad(m.H, gpu_rows * kFF) : -1;   // (group scratch: the last range's rows)
+                        const int64_t bh = m.H && !sp_chunk && !fused_l && !fz_staged_l && m.group_cap == 0 ? bad(m.H, gpu_rows * kFF) : -1;   // (group scratch: the last range's rows)
                         static int64_t reported = -1;
                         if ((bgu || bdm || bbo || bsh || bsg || bw || bh > 0) && reported != stats_.chunks) {
                             reported = stats_.chunks;
@@ -8173,7 +8181,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
 #if defined(STRATA_HAVE_STREAM_PREFILL)
         if (sp_chunk && m.sp_runner) {
-            (void) m.sp_runner->quiesce_copy_stream(m.cs, m.copy);
+            const cudaError_t qe = m.sp_runner->quiesce_copy_stream(m.copy);
+            if (qe != cudaSuccess) {
+                err = std::string("prefill: StreamPrefill quiesce_copy_stream failed: ") + cudaGetErrorString(qe);
+                return false;
+            }
             for (int s_idx = 0; s_idx < 2; ++s_idx) {
                 cudaEventRecord(m.used[s_idx], m.cs);
                 m.used_of[s_idx] = s_idx;
@@ -8655,6 +8667,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         }
     }
     if (m.fused_bufs) { why = "the fused expert layout"; return 0; }
+    if (m.sp_layout) { why = "the StreamPrefill layout"; return 0; }
     if (!m.GU || !m.Dm || (n_mmq > 0 && !m.ids_identity)) { why = "the MoE buffers are missing"; return 0; }
     // (an explicit STRATA_PREFILL_LM_TOKENS may be one chunk: the A/B against the default path, experts aside)
     const int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (lm_tokens_env() > 0 ? m.T : 2 * m.T);   // (lm_force_: run_multi - several prompts, however short)

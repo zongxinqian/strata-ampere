@@ -64,6 +64,7 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1,
     int32_t c0, int32_t c1, int32_t c2, int32_t c3) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0, %1, %2, %3}, "
@@ -74,6 +75,13 @@ __device__ __forceinline__ void mma_m16n8k32_s8(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
           "r"(b0), "r"(b1),
           "r"(c0), "r"(c1), "r"(c2), "r"(c3));
+#else
+    (void) a0; (void) a1; (void) a2; (void) a3;
+    (void) b0; (void) b1;
+    (void) c0; (void) c1; (void) c2; (void) c3;
+    d0 = d1 = d2 = d3 = 0;
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ void get_scale_min_k4_dev(int j,
@@ -241,6 +249,9 @@ __global__ void scatter_grouped_tokens_kernel(const int32_t* __restrict__ d_topk
 
 __global__ void quantize_gather_q8_k_kernel(const float* __restrict__ d_x_f32,
                                             const int32_t* __restrict__ d_sorted_tok_idx,
+                                            const int32_t* __restrict__ d_offsets,
+                                            int n_experts,
+                                            int T_tokens,
                                             int total_rows,
                                             int n_embd,
                                             int n_blocks,
@@ -248,12 +259,15 @@ __global__ void quantize_gather_q8_k_kernel(const float* __restrict__ d_x_f32,
     const int warp_in_blk = static_cast<int>(threadIdx.x) >> 5;
     const int lane        = static_cast<int>(threadIdx.x) & 31;
     const int global_warp = static_cast<int>(blockIdx.x) * 8 + warp_in_blk;
-    const int total_warps = total_rows * n_blocks;
+    const int active_rows = (d_offsets != nullptr) ? d_offsets[n_experts] : total_rows;
+    const int safe_rows   = (active_rows < total_rows) ? active_rows : total_rows;
+    const int total_warps = safe_rows * n_blocks;
     if (global_warp >= total_warps) return;
 
     const int row = global_warp / n_blocks;
     const int blk = global_warp % n_blocks;
     const int src_tok = (d_sorted_tok_idx != nullptr) ? d_sorted_tok_idx[row] : row;
+    if (src_tok < 0 || src_tok >= T_tokens) return;
 
     const float* x_ptr = d_x_f32 + static_cast<size_t>(src_tok) * n_embd + static_cast<size_t>(blk) * 256;
 
@@ -818,12 +832,14 @@ __global__ void scatter_add_weighted_kernel(const float* __restrict__ d_expert_o
                                             const float* __restrict__ d_sorted_w,
                                             int beg,
                                             int M_e,
+                                            int T_tokens,
                                             int n_embd,
                                             float* __restrict__ d_partial_out) {
     const int r = static_cast<int>(blockIdx.x);
     if (r >= M_e) return;
 
     const int tok = d_sorted_tok_idx[beg + r];
+    if (tok < 0 || tok >= T_tokens) return;
     const float w = d_sorted_w[beg + r];
 
     const float4* src4 = reinterpret_cast<const float4*>(
@@ -900,6 +916,12 @@ bool StreamPrefillRankRunner::init(int device, int n_experts, std::string& err) 
         err = "StreamPrefillRankRunner::init: cudaSetDevice failed";
         return false;
     }
+    int cc_major = 0;
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess || cc_major < 8) {
+        err = "StreamPrefillRankRunner::init: requires sm_80+ (Ampere or newer) GPU";
+        (void) cudaSetDevice(prev);
+        return false;
+    }
     device_ = device;
     n_experts_ = n_experts;
 
@@ -953,7 +975,7 @@ void StreamPrefillRankRunner::release() noexcept {
     initialized_ = false;
 }
 
-cudaError_t StreamPrefillRankRunner::quiesce_copy_stream(cudaStream_t compute_stream, cudaStream_t copy_stream) {
+cudaError_t StreamPrefillRankRunner::quiesce_copy_stream(cudaStream_t copy_stream) {
     if (!initialized_) return cudaSuccess;
     for (int s = 0; s < 2; ++s) {
         if (slot_live_[s]) {
@@ -962,7 +984,6 @@ cudaError_t StreamPrefillRankRunner::quiesce_copy_stream(cudaStream_t compute_st
             slot_live_[s] = false;
         }
     }
-    (void) compute_stream;
     return cudaSuccess;
 }
 
@@ -972,6 +993,14 @@ bool StreamPrefillRankRunner::run_layer(const RunLayerArgs& a, std::string& err)
         !a.region_base || !a.scratch0 || !a.scratch1 ||
         !a.hot_ptr_fn || !a.cold_host_ptr_fn || !a.compute_stream || !a.copy_stream) {
         err = "StreamPrefillRankRunner::run_layer: invalid arguments";
+        return false;
+    }
+    if (a.dual_gpu && (a.rank != 0 && a.rank != 1)) {
+        err = "StreamPrefillRankRunner::run_layer: dual_gpu requires rank 0 or 1";
+        return false;
+    }
+    if (!a.dual_gpu && a.rank != 0) {
+        err = "StreamPrefillRankRunner::run_layer: single-GPU mode requires rank 0";
         return false;
     }
 
@@ -1031,7 +1060,7 @@ bool StreamPrefillRankRunner::run_layer(const RunLayerArgs& a, std::string& err)
         const int total_warps = total * n_blocks;
         const int q_grid = (total_warps + 7) / 8;
         quantize_gather_q8_k_kernel<<<q_grid, 256, 0, a.compute_stream>>>(
-            a.d_x_f32, d_sorted_tok, total, kEmbd, n_blocks, d_x_q8k);
+            a.d_x_f32, d_sorted_tok, d_offsets, a.n_experts, a.T, total, kEmbd, n_blocks, d_x_q8k);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) return fail_cuda("quantize_gather_q8_k", ce);
     }
@@ -1039,6 +1068,11 @@ bool StreamPrefillRankRunner::run_layer(const RunLayerArgs& a, std::string& err)
     // 3. Synchronize pinned host counts/offsets and build deterministic dual-GPU plan (zero cross-rank lock!).
     ce = cudaEventSynchronize(ev_group_done_);
     if (ce != cudaSuccess) return fail_cuda("cudaEventSynchronize(ev_group_done)", ce);
+    if (h_offsets_[a.n_experts] != total) {
+        err = "StreamPrefillRankRunner::run_layer: invalid router expert IDs (grouped count " +
+              std::to_string(h_offsets_[a.n_experts]) + " != expected " + std::to_string(total) + ")";
+        return false;
+    }
 
     build_stream_prefill_plan(a.layer, a.n_experts, a.spec.blob_bytes, h_counts_, a.res_gpu0, a.res_gpu1,
                               a.dual_gpu, plan_);
@@ -1080,6 +1114,10 @@ bool StreamPrefillRankRunner::run_layer(const RunLayerArgs& a, std::string& err)
         const int M_e = h_counts_[eid];
         if (M_e <= 0) continue;
         const int beg = h_offsets_[eid];
+        if (beg < 0 || beg + M_e > total) {
+            err = "StreamPrefillRankRunner::run_layer: expert offset out of bounds";
+            return false;
+        }
         const BlockQ8K* x_e = d_x_q8k + static_cast<size_t>(beg) * (kEmbd / 256);
 
         if (!step.is_cold) {
@@ -1092,7 +1130,7 @@ bool StreamPrefillRankRunner::run_layer(const RunLayerArgs& a, std::string& err)
                                       d_expert_out, a.compute_stream);
             if (ce != cudaSuccess) return fail_cuda("launch_single_expert(hot)", ce);
             scatter_add_weighted_kernel<<<M_e, 256, 0, a.compute_stream>>>(
-                d_expert_out, d_sorted_tok, d_sorted_w, beg, M_e, kEmbd, a.d_out_f32);
+                d_expert_out, d_sorted_tok, d_sorted_w, beg, M_e, a.T, kEmbd, a.d_out_f32);
             ce = cudaGetLastError();
             if (ce != cudaSuccess) return fail_cuda("scatter_add(hot)", ce);
             if (a.out_resident_cnt) ++(*a.out_resident_cnt);
@@ -1109,7 +1147,7 @@ bool StreamPrefillRankRunner::run_layer(const RunLayerArgs& a, std::string& err)
             slot_live_[s] = true;
 
             scatter_add_weighted_kernel<<<M_e, 256, 0, a.compute_stream>>>(
-                d_expert_out, d_sorted_tok, d_sorted_w, beg, M_e, kEmbd, a.d_out_f32);
+                d_expert_out, d_sorted_tok, d_sorted_w, beg, M_e, a.T, kEmbd, a.d_out_f32);
             ce = cudaGetLastError();
             if (ce != cudaSuccess) return fail_cuda("scatter_add(cold)", ce);
 

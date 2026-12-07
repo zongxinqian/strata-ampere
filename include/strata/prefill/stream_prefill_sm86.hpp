@@ -59,7 +59,7 @@ public:
     bool initialized() const noexcept { return initialized_; }
 
     /// Synchronizes any pending copy_stream work against ev_slot_free_ before chunk teardown.
-    cudaError_t quiesce_copy_stream(cudaStream_t compute_stream, cudaStream_t copy_stream);
+    cudaError_t quiesce_copy_stream(cudaStream_t copy_stream);
 
     bool run_layer(const RunLayerArgs& a, std::string& err);
 
