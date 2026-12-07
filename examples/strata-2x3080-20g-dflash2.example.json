@@ -171,6 +171,7 @@
     "STRATA_SPLIT_MIN_T": "6",
     "STRATA_ADAPT_XLAYER": "1",
     "STRATA_ADAPT_MIN_U_DEAD": "1.0",
+    "STRATA_PHASE_SWAP": "1",
     "STRATA_IDX_FP16": "0"
   },
   "gpu": [
