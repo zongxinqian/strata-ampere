@@ -6218,7 +6218,7 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
 bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     evicted = false;
     if (no_window_eviction_ || keep_t < 0) return true;
-    const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
+    const int top = std::min<int>(max_t_, (int) strata::kernels::kVerifyLongT);
     const int narrow = std::min<int>(top, (int) strata::kernels::kVerifyNarrowT);
     // Priority 1: evict rare high-T (T > kVerifyNarrowT, e.g. T=12 lookup) graphs from the inactive loop bank first.
     for (int s = 1; s >= 0; --s) {
@@ -6239,27 +6239,29 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
             }
         }
     }
-    // Priority 2: evict LRU tree graphs before touching warm T=1..8 linear graphs in the inactive loop bank,
-    // so T=1 <-> T=2 switching avoids 87 ms re-capture stalls; erase the map entry so capture_tree re-captures cleanly.
-    {
+    // Priority 2: evict older LRU tree graphs (preserving the just-captured tree entry when capture_commit runs with keep_t == 0)
+    // before touching warm T=1..8 linear graphs in the inactive loop bank; erase the map entry so capture_tree re-captures cleanly.
+    auto evict_lru_tree = [&](bool preserve_latest) -> bool {
         auto victim_it = exec_tree_.end();
         for (auto it = exec_tree_.begin(); it != exec_tree_.end(); ++it) {
-            if (it->second.exec != nullptr &&
-                (victim_it == exec_tree_.end() || it->second.last_use < victim_it->second.last_use)) {
+            if (it->second.exec == nullptr) continue;
+            if (preserve_latest && keep_t == 0 && it->second.last_use == tree_use_tick_) continue;
+            if (victim_it == exec_tree_.end() || it->second.last_use < victim_it->second.last_use) {
                 victim_it = it;
             }
         }
-        if (victim_it != exec_tree_.end()) {
-            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-                err = "verify: synchronizing before tree graph eviction failed";
-                return false;
-            }
-            cudaGraphExecDestroy(victim_it->second.exec);
-            exec_tree_.erase(victim_it);
-            evicted = true;
-            return true;
+        if (victim_it == exec_tree_.end()) return true;
+        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = "verify: synchronizing before tree graph eviction failed";
+            return false;
         }
-    }
+        cudaGraphExecDestroy(victim_it->second.exec);
+        exec_tree_.erase(victim_it);
+        evicted = true;
+        return true;
+    };
+    if (!evict_lru_tree(true)) return false;
+    if (evicted) return true;
     // Priority 3: evict T=1..8 from the inactive loop/bypass bank (widest first, keeping T=1..5 warm longest).
     for (int s = 1; s >= 0; --s) {
         for (int t = narrow; t >= 1; --t) {
@@ -6279,8 +6281,11 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
             }
         }
     }
-    if (keep_t < 1) return true;
-    bool have[strata::kernels::kWindowMaxT + 1] = {};
+    if (keep_t < 1) {
+        if (!evict_lru_tree(false)) return false;
+        return true;
+    }
+    bool have[strata::kernels::kVerifyLongT + 1] = {};
     for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
     const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_);
     if (victim == 0) return true;
