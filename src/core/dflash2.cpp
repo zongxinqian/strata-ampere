@@ -613,6 +613,10 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
                 df2_quant_q4_0(row.data(), dst.data() + r * out_row, N_);
             }
             if (ok_q4) {
+                // Free the unquantized gathered head (e.g. 178 MiB Q5_K) BEFORE allocating the smaller Q4_0 buffer
+                // (146 MiB) — src is already safely copied to host RAM, cutting peak VRAM from 324 MiB to 146 MiB.
+                cudaFree(dhead_);
+                dhead_ = nullptr;
                 uint8_t* q4_buf = nullptr;
                 if (cudaMalloc((void**) &q4_buf, dst.size()) == cudaSuccess) {
                     if (cudaMemcpy(q4_buf, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -620,13 +624,18 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
                         err = "dflash2: uploading Q4_0 draft head failed";
                         return false;
                     }
-                    cudaFree(dhead_);
                     dhead_ = q4_buf;
                     dhead_bytes = (uint64_t) dst.size();
                     bind_head_type = GGML_Q4_0;
                     bind_row_bytes = (int64_t) out_row;
                 } else {
                     (void) cudaGetLastError();
+                    if (cudaMalloc((void**) &dhead_, src.size()) != cudaSuccess ||
+                        cudaMemcpy(dhead_, src.data(), src.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+                        if (dhead_ != nullptr) { cudaFree(dhead_); dhead_ = nullptr; }
+                        err = "dflash2: reallocating draft head after Q4_0 allocation fallback failed";
+                        return false;
+                    }
                 }
             }
         }

@@ -8575,7 +8575,8 @@ int main(int argc, char** argv) {
     auto batch_max_t = [&]() -> int {
         // (--batch-mtp and STRATA_PIPED_MTP draft with the draft layer's kernels, built for the narrow window: their windows
         // stay at most kVerifyNarrowT rows; only the plain batch windows are wide)
-        if (batch_mtp && !piped_mtp) return (int) strata::kernels::kVerifyNarrowT;
+        if (batch_mtp && !piped_mtp)
+            return (int) (batch_df2_wanted && stages.empty() ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
             ? std::min<int>(strata::kernels::kVerifyNarrowT, (o.batch / o.batch_groups) * (1 + pm_drafts)) : 0;
@@ -9002,7 +9003,8 @@ int main(int argc, char** argv) {
     // (--draft-fallback none) the same formula from the vocabulary file, which that drafter never read)
     // DF-05: with the MTP loaded and the same draft-head subset (the plain gather: no --mtp-q4 head, no repack) the DFlash2 shares the MTP's copy at bind
     // (STRATA_DF2_SHARE_HEAD_OFF=1: its own copy, the A/B), and the cache is sized without that second copy
-    const bool df2_expect_share = !df2_solo && !strata::core::Dflash2Drafter::head_native() && !o.mtp.empty() && std::getenv("STRATA_DF2_SHARE_HEAD_OFF") == nullptr &&
+    const bool df2_expect_share = !df2_solo && !(tp2_on && !(batch_mtp && !batch_df2_wanted)) &&
+                                  !strata::core::Dflash2Drafter::head_native() && !o.mtp.empty() && std::getenv("STRATA_DF2_SHARE_HEAD_OFF") == nullptr &&
                                   std::getenv("STRATA_MTP_FULL_HEAD") == nullptr && std::getenv("STRATA_Q6_PACKED") == nullptr && std::getenv("STRATA_MTP_Q8_SM60") == nullptr &&
                                   std::filesystem::exists(df2_vocab_path());
     auto df2_offer_head = [&]() {   // after mtp.bind, before df2.bind
@@ -9028,7 +9030,7 @@ int main(int argc, char** argv) {
                 const int64_t nv = (int64_t) (size / 4);
                 const bool df2_q4h = std::getenv("STRATA_DF2_HEAD_Q4") != nullptr && std::atoi(std::getenv("STRATA_DF2_HEAD_Q4")) != 0;
                 const char* tp2h_e = std::getenv("STRATA_DF2_HEAD_TP2");
-                const bool df2_tp2h = tp2_head_split > 0 && !(tp2h_e != nullptr && std::atoi(tp2h_e) == 0) && nv >= 256;
+                const bool df2_tp2h = tp2_head_split > 0 && !batch_df2_wanted && !(tp2h_e != nullptr && std::atoi(tp2h_e) == 0) && nv >= 256;
                 const int64_t gpu0_nv = df2_tp2h ? (((nv / 2) + 31) & ~31LL) : nv;
                 const int64_t rb = (df2_q4h && (g.n_embd % 32) == 0) ? (int64_t) (g.n_embd / 32) * 18 : (int64_t) native_head.row_bytes();
                 bytes = (int64_t) strata::core::Dflash2Drafter::kDrafts * gpu0_nv * (int64_t) sizeof(float) + gpu0_nv * rb + (int64_t) size;
@@ -9379,9 +9381,10 @@ int main(int argc, char** argv) {
                             const char* v = std::getenv("STRATA_TP2_VRAM_TRIM");
                             return !(v != nullptr && v[0] == '0');
                         }();
-                        const int64_t df2_extra_pre = (tp2_on && tp2_vram_trim_pre && !df2_expect_share && df2_solo && pf_borrow)
+                        const int64_t df2_batch_slot_b = batch_df2_wanted ? (int64_t) o.batch * (24ll << 20) : 0ll;
+                        const int64_t df2_extra_pre = (tp2_on && tp2_vram_trim_pre && !df2_expect_share && df2_solo && pf_borrow && !batch_df2_wanted)
                                                           ? (16ll << 20)
-                                                          : ((48ll << 20) + (o.serve ? (112ll << 20) : 0ll));
+                                                          : ((48ll << 20) + (o.serve ? (112ll << 20) : 0ll) + df2_batch_slot_b);
                         if (use_df2 && native_head.loaded()) mtp_b += df2_head_bytes() + df2_extra_pre;   // DFlash2's own draft head and logits (serve: and the prompt staging)
 #endif
                         if (stages.empty())
@@ -9727,9 +9730,10 @@ int main(int argc, char** argv) {
             return !(v != nullptr && v[0] == '0');
         }();
 #if defined(STRATA_HAVE_DFLASH2)
-        const int64_t df2_extra_b = (tp2_on && tp2_vram_trim && !df2_expect_share && df2_solo && pf_borrow)
+        const int64_t df2_batch_slot_b2 = batch_df2_wanted ? (int64_t) o.batch * (24ll << 20) : 0ll;
+        const int64_t df2_extra_b = (tp2_on && tp2_vram_trim && !df2_expect_share && df2_solo && pf_borrow && !batch_df2_wanted)
                                         ? (16ll << 20)
-                                        : ((48ll << 20) + (o.serve ? (112ll << 20) : 0ll));
+                                        : ((48ll << 20) + (o.serve ? (112ll << 20) : 0ll) + df2_batch_slot_b2);
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + df2_extra_b;   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first + loop_graph_b;
@@ -14154,12 +14158,18 @@ int main(int argc, char** argv) {
         ver.set_remote_expert_opt(remote_opt.get());
         ver.set_no_pcie(!o.pcie_frac_auto && o.pcie_frac == 0.0 && !pcie_balance());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
-        if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+        const size_t batch_graph_lim = [&]() -> size_t {
+            if (const char* v = std::getenv("STRATA_BATCH_GRAPH_LIMIT"); v != nullptr && std::atoi(v) > 0)
+                return (size_t) std::atoi(v);
+            return (tp1 != nullptr && batch_mtp) ? (size_t) 24 : (size_t) 64;
+        }();
+        if (batch_mtp) ver.set_batch_graph_limit(batch_graph_lim);   // --batch-mtp / --batch-df2: bound batch graph LRU cache on GPU0
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers());
         if (batch_df2) ver.set_batch_taps(true);
 #endif
         if (tp1) {
+            if (batch_mtp) tp1->ver.set_batch_graph_limit(batch_graph_lim);   // bound GPU1 batch graph LRU cache identically to GPU0
             tp1->ver.set_tp(&tp1->comm, 1, false, nullptr);
             ver.set_tp(&tp1->comm, 0, true, &tp1->ver);
             if (use_mtp && !(batch_mtp && !batch_df2)) mtp.set_head_peer(tp1->dev, &tp1->comm);
@@ -18625,7 +18635,9 @@ int main(int argc, char** argv) {
             // Each MTP slot uses two rows; rotate slots when more than four are active.
             int A = 0;
             // (--batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT)
-            const int win_cap = batch_mtp ? (int) strata::kernels::kVerifyNarrowT : (int) strata::kernels::kVerifyMaxT;
+            const int win_cap = (batch_mtp && !(batch_df2 && stages.empty()))
+                                    ? (int) strata::kernels::kVerifyNarrowT
+                                    : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             // DFlash2 slots: the rows beyond one a slot are SPARE; they carry the slots' drafts, shared evenly in slot order (so the layout of a window
             // depends on which slots are active, not on the drafts: the captured batch graphs are reused).  More slots than rows: no drafts, the slots
