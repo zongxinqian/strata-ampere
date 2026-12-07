@@ -6138,6 +6138,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         rla.out_resident_cnt = &stats_.experts_resident;
                         rla.out_streamed_cnt = &stats_.experts_streamed;
                         const int64_t streamed_before = stats_.experts_streamed;
+                        pt.mark(kPfGemmGU, cs);
                         if (!m.sp_runner->run_layer(rla, err)) return false;
                         stats_.experts_dma += (stats_.experts_streamed - streamed_before);
 #endif
