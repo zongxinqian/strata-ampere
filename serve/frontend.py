@@ -1423,7 +1423,11 @@ class OutputParser:
         thinking: written right after a quote or backtick and followed by anything but a line break, as in `</think>`
         or "</think>...".  The end of the thinking is followed by a line break.  None while the character after the
         tag has not arrived."""
+        head = self.line + self.buf[:i]
         before = self.buf[i - 1] if i else self.line[-1:]
+        if before == "`" and len(head) - len(head.rstrip("`")) >= 3:
+            # EMPTY-0229: three backticks or more right before </think> close a code fence, not an inline quote of the tag.
+            return False
         if before not in ('"', "'", "`"):
             return False
         after = self.buf[i + len(THINK_END):]

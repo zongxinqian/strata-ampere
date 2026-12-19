@@ -178,7 +178,8 @@
     "STRATA_BATCH_SELF_COMMIT": "1",
     "STRATA_IDX_FP16": "1",
     "STRATA_SELECT_FAST_FP16": "1",
-    "STRATA_TREE_GRAPH_CAP": "4"
+    "STRATA_TREE_GRAPH_CAP": "4",
+    "STRATA_NATIVE_DENSE_ARENA": "1"
   },
   "gpu": [
     0,
